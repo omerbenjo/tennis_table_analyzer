@@ -95,12 +95,22 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                 center_x = (x1 + x2) // 2
                 center_y = (y1 + y2) // 2
                 
-                player_positions.append((center_x, center_y, x1, y1, x2, y2, kp))
+                # Filter out detections that are too high in the frame (likely referee)
+                # Players are at the bottom of the frame; referee is seated higher up
+                # Keep only detections where the bounding box center Y is in the bottom 65% of frame
+                if center_y >= 0.35 * height:
+                    player_positions.append((center_x, center_y, x1, y1, x2, y2, kp))
         
+        # Better Logic: If we have more than 2 low detections, sort by Y descending
+        # and take the two lowest (highest Y values = closest to camera/bottom of frame)
+        if len(player_positions) > 2:
+            player_positions.sort(key=lambda p: p[1], reverse=True)
+            player_positions = player_positions[:2]
+        
+        # Now sort the 1-2 remaining detections by X to determine Player 1 (leftmost) and Player 2 (rightmost)
         player_positions.sort(key=lambda p: p[0])
         
-        num_players = min(2, len(player_positions))
-        selected_players = player_positions[:num_players]
+        selected_players = player_positions
         
         for pos in selected_players:
             center_x, center_y, x1, y1, x2, y2, kp = pos
@@ -158,7 +168,7 @@ def generate_heatmap(csv_path, output_path, frame_width=1920, frame_height=1080)
             hb = ax.hexbin(x_data, y_data, gridsize=20, cmap='YlOrRd', 
                           extent=[0, frame_width, 0, frame_height])
             ax.set_xlim(0, frame_width)
-            ax.set_ylim(0, frame_height)
+            ax.set_ylim(frame_height, 0)  # Flip Y-axis: 0 at top, frame_height at bottom
             ax.set_xlabel('X Position')
             ax.set_ylabel('Y Position')
             ax.set_title(title)
