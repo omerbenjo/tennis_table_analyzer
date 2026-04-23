@@ -239,19 +239,19 @@ def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
     ax.imshow(first_frame_rgb, extent=[0, frame_width, frame_height, 0])
     
     if len(all_x) > 0:
-        # Use finer hexagons for less blobby appearance
-        hb = ax.hexbin(all_x, all_y, gridsize=70, cmap='jet',
+        # Adjust gridsize for natural-looking clouds on court
+        hb = ax.hexbin(all_x, all_y, gridsize=55, cmap='jet',
                       extent=[0, frame_width, 0, frame_height],
-                      alpha=0.5, mincnt=0, edgecolors='none')
+                      alpha=0.5, mincnt=1, edgecolors='none')
         
-        # Apply Gaussian blur for "glowing" effect with increased smoothing
+        # Apply Gaussian blur for "glowing" effect
         counts = hb.get_array()
         smoothed = gaussian_filter(counts, sigma=2.0)
         
         hb.remove()
-        hb_smooth = ax.hexbin(all_x, all_y, gridsize=70, cmap='jet',
+        hb_smooth = ax.hexbin(all_x, all_y, gridsize=55, cmap='jet',
                              extent=[0, frame_width, 0, frame_height],
-                             alpha=0.5, mincnt=0, edgecolors='none')
+                             alpha=0.6, mincnt=1, edgecolors='none')
         hb_smooth.set_array(smoothed)
         
         # Colorbar with LogNorm for better dynamic range
