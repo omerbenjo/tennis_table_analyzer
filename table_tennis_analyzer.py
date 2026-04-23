@@ -3,6 +3,7 @@ import csv
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
+import numpy as np
 from ultralytics import YOLO
 
 START_FRAME = 0
@@ -148,7 +149,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     print(f"Video saved to {output_video_path}")
     print(f"CSV saved to {output_csv_path}")
 
-def generate_heatmap(csv_path, output_path, frame_width=1920, frame_height=1080):
+def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
     df = pd.read_csv(csv_path)
     
     player1_x = df['player1_x'].dropna().astype(int).values
@@ -156,31 +157,53 @@ def generate_heatmap(csv_path, output_path, frame_width=1920, frame_height=1080)
     player2_x = df['player2_x'].dropna().astype(int).values
     player2_y = df['player2_y'].dropna().astype(int).values
     
-    fig, axes = plt.subplots(1, 2, figsize=(16, 9), sharex=True, sharey=True)
+    # Combine coordinates from both players
+    all_x = np.concatenate([player1_x, player2_x])
+    all_y = np.concatenate([player1_y, player2_y])
     
-    for ax, x_data, y_data, title in zip(
-        axes,
-        [player1_x, player2_x],
-        [player1_y, player2_y],
-        ["Player 1", "Player 2"]
-    ):
-        if len(x_data) > 0:
-            hb = ax.hexbin(x_data, y_data, gridsize=20, cmap='YlOrRd', 
-                          extent=[0, frame_width, 0, frame_height])
-            ax.set_xlim(0, frame_width)
-            ax.set_ylim(frame_height, 0)  # Flip Y-axis: 0 at top, frame_height at bottom
-            ax.set_xlabel('X Position')
-            ax.set_ylabel('Y Position')
-            ax.set_title(title)
-            plt.colorbar(hb, ax=ax, label='Frame Count')
+    # Extract video dimensions and first frame from input video
+    cap = cv2.VideoCapture(input_video_path)
+    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    ret, first_frame = cap.read()
+    cap.release()
     
-    plt.suptitle('Player Position Heatmap')
+    if not ret:
+        print(f"Warning: Could not read first frame from {input_video_path}")
+        # Create a blank dark background as fallback
+        first_frame_rgb = np.ones((frame_height, frame_width, 3), dtype=np.uint8) * 50
+    else:
+        # Convert BGR (OpenCV) to RGB (matplotlib)
+        first_frame_rgb = cv2.cvtColor(first_frame, cv2.COLOR_BGR2RGB)
+    
+    # Create single plot with overlay style
+    fig, ax = plt.subplots(figsize=(16, 9))
+    
+    # Display background frame (original court)
+    ax.imshow(first_frame_rgb, extent=[0, frame_width, frame_height, 0])
+    
+    # Overlay heatmap density with transparency
+    if len(all_x) > 0:
+        hb = ax.hexbin(all_x, all_y, gridsize=35, cmap='jet',
+                      extent=[0, frame_width, 0, frame_height],
+                      alpha=0.6, mincnt=1)
+        # Add colorbar for density
+        plt.colorbar(hb, ax=ax, label='Position Density', fraction=0.03, pad=0.04)
+    
+    # Clean look: remove axes and ticks
+    ax.set_xlim(0, frame_width)
+    ax.set_ylim(frame_height, 0)  # Y=0 at top
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_frame_on(False)
+    ax.set_title("Combined Player Position Heatmap", fontsize=16, pad=20)
+    
     plt.tight_layout()
-    plt.savefig(output_path, dpi=150)
+    plt.savefig(output_path, dpi=150, bbox_inches='tight')
     plt.close()
     
     print(f"Heatmap saved to {output_path}")
 
 if __name__ == "__main__":
     analyze_video("input.mp4", "output_with_detections.mp4", "player_positions.csv")
-    generate_heatmap("player_positions.csv", "player_position_heatmap.png")
+    generate_heatmap("player_positions.csv", "player_position_heatmap.png", "input.mp4")
