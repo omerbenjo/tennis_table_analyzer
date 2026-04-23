@@ -206,7 +206,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
 def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
     from scipy.ndimage import gaussian_filter
     import matplotlib.cm as cm
-    from matplotlib.colors import Normalize
+    from matplotlib.colors import Normalize, LogNorm
     
     df = pd.read_csv(csv_path)
     
@@ -242,25 +242,25 @@ def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
         # Use finer hexagons for less blobby appearance
         hb = ax.hexbin(all_x, all_y, gridsize=70, cmap='jet',
                       extent=[0, frame_width, 0, frame_height],
-                      alpha=0.3, mincnt=0, edgecolors='none')
+                      alpha=0.5, mincnt=0, edgecolors='none')
         
-        # Apply Gaussian blur for "glowing" effect with moderate smoothing
+        # Apply Gaussian blur for "glowing" effect with increased smoothing
         counts = hb.get_array()
-        smoothed = gaussian_filter(counts, sigma=1.5)
+        smoothed = gaussian_filter(counts, sigma=2.0)
         
         hb.remove()
         hb_smooth = ax.hexbin(all_x, all_y, gridsize=70, cmap='jet',
                              extent=[0, frame_width, 0, frame_height],
-                             alpha=0.35, mincnt=0, edgecolors='none')
+                             alpha=0.5, mincnt=0, edgecolors='none')
         hb_smooth.set_array(smoothed)
         
-        # Colorbar
+        # Colorbar with LogNorm for better dynamic range
         vmax = np.max(smoothed)
-        vmin = 0
-        norm = Normalize(vmin=vmin, vmax=vmax)
+        vmin = 1  # LogNorm requires vmin > 0
+        norm = LogNorm(vmin=vmin, vmax=vmax)
         hb_smooth.set_norm(norm)
         
-        plt.colorbar(hb_smooth, ax=ax, label='Position Density', fraction=0.03, pad=0.04)
+        plt.colorbar(hb_smooth, ax=ax, label='Position Density (Log Scale)', fraction=0.03, pad=0.04)
     
     # Clean look: remove axes and ticks
     ax.set_xlim(0, frame_width)
