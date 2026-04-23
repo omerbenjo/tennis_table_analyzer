@@ -7,7 +7,7 @@ import numpy as np
 from ultralytics import YOLO
 
 START_FRAME = 0
-END_FRAME = 200
+END_FRAME = 2000
 
 SKELETON_CONNECTIONS = [
     ([0, 1], (255, 0, 0)),      # nose -> left_eye (blue)
@@ -150,6 +150,10 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     print(f"CSV saved to {output_csv_path}")
 
 def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
+    from scipy.ndimage import gaussian_filter
+    import matplotlib.cm as cm
+    from matplotlib.colors import Normalize
+    
     df = pd.read_csv(csv_path)
     
     player1_x = df['player1_x'].dropna().astype(int).values
@@ -170,10 +174,8 @@ def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
     
     if not ret:
         print(f"Warning: Could not read first frame from {input_video_path}")
-        # Create a blank dark background as fallback
         first_frame_rgb = np.ones((frame_height, frame_width, 3), dtype=np.uint8) * 50
     else:
-        # Convert BGR (OpenCV) to RGB (matplotlib)
         first_frame_rgb = cv2.cvtColor(first_frame, cv2.COLOR_BGR2RGB)
     
     # Create single plot with overlay style
@@ -182,24 +184,43 @@ def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
     # Display background frame (original court)
     ax.imshow(first_frame_rgb, extent=[0, frame_width, frame_height, 0])
     
-    # Overlay heatmap density with transparency
     if len(all_x) > 0:
-        hb = ax.hexbin(all_x, all_y, gridsize=35, cmap='jet',
+        # Use smaller hexagons for more detail
+        hb = ax.hexbin(all_x, all_y, gridsize=60, cmap='jet',
                       extent=[0, frame_width, 0, frame_height],
-                      alpha=0.6, mincnt=1)
-        # Add colorbar for density
-        plt.colorbar(hb, ax=ax, label='Position Density', fraction=0.03, pad=0.04)
+                      alpha=0.7, mincnt=0, edgecolors='none')
+        
+        # Apply Gaussian blur for "glowing" effect
+        counts = hb.get_array()
+        # Smooth the density counts
+        smoothed = gaussian_filter(counts, sigma=2.5)
+        
+        # Remove original hexbin and plot smoothed density with more vibrant colors
+        hb.remove()
+        hb_smooth = ax.hexbin(all_x, all_y, gridsize=60, cmap='jet',
+                             extent=[0, frame_width, 0, frame_height],
+                             alpha=0.75, mincnt=0, edgecolors='none')
+        hb_smooth.set_array(smoothed)
+        
+        # Colorbar with adjusted limits to show low counts vibrantly
+        # Use a normalization that amplifies lower values
+        vmax = np.max(smoothed)
+        vmin = 0
+        norm = Normalize(vmin=vmin, vmax=vmax)
+        hb_smooth.set_norm(norm)
+        
+        plt.colorbar(hb_smooth, ax=ax, label='Position Density', fraction=0.03, pad=0.04)
     
     # Clean look: remove axes and ticks
     ax.set_xlim(0, frame_width)
-    ax.set_ylim(frame_height, 0)  # Y=0 at top
+    ax.set_ylim(frame_height, 0)
     ax.set_xticks([])
     ax.set_yticks([])
     ax.set_frame_on(False)
     ax.set_title("Combined Player Position Heatmap", fontsize=16, pad=20)
     
     plt.tight_layout()
-    plt.savefig(output_path, dpi=150, bbox_inches='tight')
+    plt.savefig(output_path, dpi=200, bbox_inches='tight')
     plt.close()
     
     print(f"Heatmap saved to {output_path}")
