@@ -29,6 +29,47 @@ SKELETON_CONNECTIONS = [
 ]
 
 
+def is_valid_frame(detections, frame_width, frame_height, 
+                   min_players=2, max_relative_size=0.15, 
+                   min_x_distance_ratio=0.25):
+    """
+    Determine if a frame represents actual gameplay (wide shot with both players).
+    
+    Args:
+        detections: List of tuples (center_x, center_y, x1, y1, x2, y2, kp)
+        frame_width, frame_height: Video dimensions
+        min_players: Minimum number of players required (typically 2)
+        max_relative_size: Max allowed bounding box area as fraction of total frame
+        min_x_distance_ratio: Minimum X distance between players as fraction of frame width
+    
+    Returns:
+        bool: True if frame is valid gameplay, False if close-up/replay
+    """
+    if len(detections) != min_players:
+        return False
+    
+    # Calculate bounding box areas and check they're not too large (not close-ups)
+    for center_x, center_y, x1, y1, x2, y2, kp in detections:
+        box_area = (x2 - x1) * (y2 - y1)
+        frame_area = frame_width * frame_height
+        relative_size = box_area / frame_area
+        
+        # If any person takes up more than max_relative_size of frame, reject
+        if relative_size > max_relative_size:
+            return False
+    
+    # Check X-distance between the two players
+    # They should be reasonably far apart (on opposite sides of the table)
+    x_positions = [d[0] for d in detections]
+    x_distance = abs(x_positions[0] - x_positions[1])
+    min_x_distance = min_x_distance_ratio * frame_width
+    
+    if x_distance < min_x_distance:
+        return False
+    
+    return True
+
+
 def draw_skeleton(frame, kp_data, box_coords):
     """Draw full colorful skeleton lines connecting joints."""
     x1, y1, x2, y2 = box_coords
@@ -48,6 +89,7 @@ def draw_skeleton(frame, kp_data, box_coords):
         if jx > 0 and jy > 0:
             if x1 <= jx <= x2 and y1 <= jy <= y2:
                 cv2.circle(frame, (jx, jy), 5, (0, 255, 255), -1)
+
 
 def analyze_video(input_path, output_video_path, output_csv_path):
     model = YOLO("yolo26n-pose.pt")
@@ -102,6 +144,10 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                 if center_y >= 0.35 * height:
                     player_positions.append((center_x, center_y, x1, y1, x2, y2, kp))
         
+        # Validate frame: ensure we have exactly 2 players who are not too large
+        # and are reasonably far apart (actual gameplay, not close-up/replay)
+        is_valid = is_valid_frame(player_positions, width, height)
+        
         # Better Logic: If we have more than 2 low detections, sort by Y descending
         # and take the two lowest (highest Y values = closest to camera/bottom of frame)
         if len(player_positions) > 2:
@@ -111,7 +157,14 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         # Now sort the 1-2 remaining detections by X to determine Player 1 (leftmost) and Player 2 (rightmost)
         player_positions.sort(key=lambda p: p[0])
         
-        selected_players = player_positions
+        # Only use these positions if frame is valid
+        if is_valid:
+            selected_players = player_positions
+        elif len(player_positions) >= 1:
+            # For invalid frames, don't track any players (skip writing)
+            selected_players = []
+        else:
+            selected_players = []
         
         for pos in selected_players:
             center_x, center_y, x1, y1, x2, y2, kp = pos
@@ -119,7 +172,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
             kp_data = kp.data[0].cpu().numpy()
             draw_skeleton(frame, kp_data, (x1, y1, x2, y2))
         
-        if len(selected_players) == 2:
+        if is_valid and len(selected_players) == 2:
             p1 = selected_players[0]
             p2 = selected_players[1]
             csv_writer.writerow([frame_num, p1[0], p1[1], p2[0], p2[1]])
@@ -127,12 +180,13 @@ def analyze_video(input_path, output_video_path, output_csv_path):
             cv2.rectangle(frame, (p2[2], p2[3]), (p2[4], p2[5]), (0, 255, 0), 2)
             cv2.putText(frame, "Player 1", (p1[2], p1[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
             cv2.putText(frame, "Player 2", (p2[2], p2[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-        elif len(selected_players) == 1:
+        elif is_valid and len(selected_players) == 1:
             p1 = selected_players[0]
             csv_writer.writerow([frame_num, p1[0], p1[1], '', ''])
             cv2.rectangle(frame, (p1[2], p1[3]), (p1[4], p1[5]), (0, 255, 0), 2)
             cv2.putText(frame, "Player 1", (p1[2], p1[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
         else:
+            # Invalid frame or no players detected - write empty row, no drawing
             csv_writer.writerow([frame_num, '', '', '', ''])
         
         out.write(frame)
@@ -185,25 +239,22 @@ def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
     ax.imshow(first_frame_rgb, extent=[0, frame_width, frame_height, 0])
     
     if len(all_x) > 0:
-        # Use smaller hexagons for more detail
-        hb = ax.hexbin(all_x, all_y, gridsize=60, cmap='jet',
+        # Use finer hexagons for less blobby appearance
+        hb = ax.hexbin(all_x, all_y, gridsize=70, cmap='jet',
                       extent=[0, frame_width, 0, frame_height],
-                      alpha=0.7, mincnt=0, edgecolors='none')
+                      alpha=0.3, mincnt=0, edgecolors='none')
         
-        # Apply Gaussian blur for "glowing" effect
+        # Apply Gaussian blur for "glowing" effect with moderate smoothing
         counts = hb.get_array()
-        # Smooth the density counts
-        smoothed = gaussian_filter(counts, sigma=2.5)
+        smoothed = gaussian_filter(counts, sigma=1.5)
         
-        # Remove original hexbin and plot smoothed density with more vibrant colors
         hb.remove()
-        hb_smooth = ax.hexbin(all_x, all_y, gridsize=60, cmap='jet',
+        hb_smooth = ax.hexbin(all_x, all_y, gridsize=70, cmap='jet',
                              extent=[0, frame_width, 0, frame_height],
-                             alpha=0.75, mincnt=0, edgecolors='none')
+                             alpha=0.35, mincnt=0, edgecolors='none')
         hb_smooth.set_array(smoothed)
         
-        # Colorbar with adjusted limits to show low counts vibrantly
-        # Use a normalization that amplifies lower values
+        # Colorbar
         vmax = np.max(smoothed)
         vmin = 0
         norm = Normalize(vmin=vmin, vmax=vmax)
@@ -227,4 +278,5 @@ def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
 
 if __name__ == "__main__":
     analyze_video("input.mp4", "output_with_detections.mp4", "player_positions.csv")
-    generate_heatmap("player_positions.csv", "player_position_heatmap.png", "input.mp4")
+    # Use cleaned CSV for heatmap (filtered to gameplay frames only)
+    generate_heatmap("player_positions_cleaned.csv", "player_position_heatmap.png", "input.mp4")
