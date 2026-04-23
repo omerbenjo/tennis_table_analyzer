@@ -1,9 +1,52 @@
 import cv2
 import csv
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
 from ultralytics import YOLO
 
 START_FRAME = 0
 END_FRAME = 200
+
+SKELETON_CONNECTIONS = [
+    ([0, 1], (255, 0, 0)),      # nose -> left_eye (blue)
+    ([0, 2], (0, 255, 0)),      # nose -> right_eye (green)
+    ([1, 3], (255, 255, 0)),   # left_eye -> left_ear (cyan)
+    ([2, 4], (0, 255, 255)),   # right_eye -> right_ear (yellow)
+    ([5, 6], (255, 0, 255)),   # left_shoulder -> right_shoulder (magenta)
+    ([5, 7], (255, 165, 0)),   # left_shoulder -> left_elbow (orange)
+    ([7, 9], (255, 128, 0)),   # left_elbow -> left_wrist (dark orange)
+    ([6, 8], (128, 0, 128)),  # right_shoulder -> right_elbow (purple)
+    ([8, 10], (128, 0, 255)),  # right_elbow -> right_wrist (violet)
+    ([5, 11], (0, 255, 128)),  # left_shoulder -> left_hip (teal)
+    ([6, 12], (0, 128, 255)), # right_shoulder -> right_hip (olive)
+    ([11, 12], (255, 0, 128)),# left_hip -> right_hip (rose)
+    ([11, 13], (0, 0, 255)),  # left_hip -> left_knee (red)
+    ([13, 15], (255, 0, 0)),  # left_knee -> left_ankle (blue)
+    ([12, 14], (0, 128, 128)),# right_hip -> right_knee (dark cyan)
+    ([14, 16], (128, 128, 0)),# right_knee -> right_ankle (dark yellow)
+]
+
+
+def draw_skeleton(frame, kp_data, box_coords):
+    """Draw full colorful skeleton lines connecting joints."""
+    x1, y1, x2, y2 = box_coords
+    
+    for joint_idx, color in SKELETON_CONNECTIONS:
+        idx1, idx2 = joint_idx
+        if idx1 < len(kp_data) and idx2 < len(kp_data):
+            j1x, j1y = int(kp_data[idx1][0]), int(kp_data[idx1][1])
+            j2x, j2y = int(kp_data[idx2][0]), int(kp_data[idx2][1])
+            
+            if j1x > 0 and j1y > 0 and j2x > 0 and j2y > 0:
+                if x1 <= j1x <= x2 and y1 <= j1y <= y2 and x1 <= j2x <= x2 and y1 <= j2y <= y2:
+                    cv2.line(frame, (j1x, j1y), (j2x, j2y), color, 3)
+    
+    for joint in kp_data:
+        jx, jy = int(joint[0]), int(joint[1])
+        if jx > 0 and jy > 0:
+            if x1 <= jx <= x2 and y1 <= jy <= y2:
+                cv2.circle(frame, (jx, jy), 5, (0, 255, 255), -1)
 
 def analyze_video(input_path, output_video_path, output_csv_path):
     model = YOLO("yolo26n-pose.pt")
@@ -53,26 +96,30 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                 center_y = (y1 + y2) // 2
                 
                 player_positions.append((center_x, center_y, x1, y1, x2, y2, kp))
-                
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                
-                kp_data = kp.data[0].cpu().numpy()
-                for joint in kp_data:
-                    jx, jy = int(joint[0]), int(joint[1])
-                    if jx > 0 and jy > 0:
-                        cv2.circle(frame, (jx, jy), 5, (0, 0, 255), -1)
         
         player_positions.sort(key=lambda p: p[0])
         
-        if len(player_positions) >= 2:
-            p1 = player_positions[0]
-            p2 = player_positions[1]
+        num_players = min(2, len(player_positions))
+        selected_players = player_positions[:num_players]
+        
+        for pos in selected_players:
+            center_x, center_y, x1, y1, x2, y2, kp = pos
+            
+            kp_data = kp.data[0].cpu().numpy()
+            draw_skeleton(frame, kp_data, (x1, y1, x2, y2))
+        
+        if len(selected_players) == 2:
+            p1 = selected_players[0]
+            p2 = selected_players[1]
             csv_writer.writerow([frame_num, p1[0], p1[1], p2[0], p2[1]])
+            cv2.rectangle(frame, (p1[2], p1[3]), (p1[4], p1[5]), (0, 255, 0), 2)
+            cv2.rectangle(frame, (p2[2], p2[3]), (p2[4], p2[5]), (0, 255, 0), 2)
             cv2.putText(frame, "Player 1", (p1[2], p1[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
             cv2.putText(frame, "Player 2", (p2[2], p2[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-        elif len(player_positions) == 1:
-            p1 = player_positions[0]
+        elif len(selected_players) == 1:
+            p1 = selected_players[0]
             csv_writer.writerow([frame_num, p1[0], p1[1], '', ''])
+            cv2.rectangle(frame, (p1[2], p1[3]), (p1[4], p1[5]), (0, 255, 0), 2)
             cv2.putText(frame, "Player 1", (p1[2], p1[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
         else:
             csv_writer.writerow([frame_num, '', '', '', ''])
@@ -91,5 +138,39 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     print(f"Video saved to {output_video_path}")
     print(f"CSV saved to {output_csv_path}")
 
+def generate_heatmap(csv_path, output_path, frame_width=1920, frame_height=1080):
+    df = pd.read_csv(csv_path)
+    
+    player1_x = df['player1_x'].dropna().astype(int).values
+    player1_y = df['player1_y'].dropna().astype(int).values
+    player2_x = df['player2_x'].dropna().astype(int).values
+    player2_y = df['player2_y'].dropna().astype(int).values
+    
+    fig, axes = plt.subplots(1, 2, figsize=(16, 9), sharex=True, sharey=True)
+    
+    for ax, x_data, y_data, title in zip(
+        axes,
+        [player1_x, player2_x],
+        [player1_y, player2_y],
+        ["Player 1", "Player 2"]
+    ):
+        if len(x_data) > 0:
+            hb = ax.hexbin(x_data, y_data, gridsize=20, cmap='YlOrRd', 
+                          extent=[0, frame_width, 0, frame_height])
+            ax.set_xlim(0, frame_width)
+            ax.set_ylim(0, frame_height)
+            ax.set_xlabel('X Position')
+            ax.set_ylabel('Y Position')
+            ax.set_title(title)
+            plt.colorbar(hb, ax=ax, label='Frame Count')
+    
+    plt.suptitle('Player Position Heatmap')
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150)
+    plt.close()
+    
+    print(f"Heatmap saved to {output_path}")
+
 if __name__ == "__main__":
     analyze_video("input.mp4", "output_with_detections.mp4", "player_positions.csv")
+    generate_heatmap("player_positions.csv", "player_position_heatmap.png")
