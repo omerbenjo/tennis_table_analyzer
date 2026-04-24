@@ -183,10 +183,10 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     except Exception as e:
         print(f"Warning: EasyOCR initialization failed ({e}). OCR will be disabled.")
         ocr_reader = None
-    # Define region of interest for scoreboard (top-center area)
-    roi_x = int(width * 0.25)
-    roi_y = int(height * 0.05)
-    roi_w = int(width * 0.5)
+    # Define region of interest for scoreboard (bottom-left area)
+    roi_x = int(width * 0.05)
+    roi_y = int(height * 0.80)
+    roi_w = int(width * 0.35)
     roi_h = int(height * 0.15)
     # State variables for scores
     score_state = {
@@ -218,8 +218,8 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         if not ret:
             break
         
-        # --- Scoreboard OCR ---
-        if ocr_reader is not None:
+        # --- Scoreboard OCR (every 15 frames for speed) ---
+        if ocr_reader is not None and frame_num % 15 == 0:
             fh, fw = frame.shape[:2]
             y1 = roi_y
             y2 = min(roi_y + roi_h, fh)
@@ -227,6 +227,9 @@ def analyze_video(input_path, output_video_path, output_csv_path):
             x2 = min(roi_x + roi_w, fw)
             if y2 > y1 and x2 > x1:
                 roi_img = frame[y1:y2, x1:x2]
+                # Save debug image every 100 frames
+                if frame_num % 100 == 0:
+                    cv2.imwrite(f"debug_scoreboard_frame_{frame_num}.jpg", roi_img)
                 try:
                     ocr_detections = ocr_reader.readtext(roi_img, detail=1, paragraph=False)
                     parsed = parse_ocr_detections(ocr_detections, fh)
