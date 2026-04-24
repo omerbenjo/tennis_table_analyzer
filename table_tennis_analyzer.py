@@ -7,9 +7,17 @@ import numpy as np
 from ultralytics import YOLO
 import easyocr
 import re
+import ssl
+import os
+
+# Fix SSL certificate issues on macOS for EasyOCR model download
+try:
+    ssl._create_default_https_context = ssl._create_unverified_context
+except Exception:
+    pass
 
 START_FRAME = 0
-END_FRAME = 2000
+END_FRAME = 3000
 
 SKELETON_CONNECTIONS = [
     ([0, 1], (255, 0, 0)),      # nose -> left_eye (blue)
@@ -95,81 +103,77 @@ def draw_skeleton(frame, kp_data, box_coords):
 
 def parse_ocr_detections(detections, frame_height):
     """
-    Parse OCR detections to extract game and point scores for two players.
-    Returns a dict with keys p1_games, p2_games, p1_points, p2_points. Missing values are None.
+    Row-based scoreboard parsing.
+    Scoreboard has two rows (top = Player 1, bottom = Player 2).
+    Within each row, numbers appear left-to-right as: [Games] [Points].
+    Returns dict with p1_games, p1_points, p2_games, p2_points (None if not detected).
     """
-    items = []
-    for detection in detections:
-        bbox, text, conf = detection
-        nums = [int(s) for s in re.findall(r'\b\d+\b', text)]
-        if not nums:
-            continue
-        y_top = (bbox[0][1] + bbox[1][1]) / 2
-        x_center = (bbox[0][0] + bbox[2][0]) / 2
-        items.append((y_top, x_center, nums))
-
-    if not items:
+    # Helper: accept only if text is purely digits after OCR-error correction
+    def extract_num(text):
+        t = text.replace('O', '0').replace('o', '0')
+        t = t.replace('I', '1').replace('l', '1').replace('|', '1')
+        t = ''.join(t.split())
+        if t.isdigit():
+            return int(t)
         return None
 
+    items = []  # (y_center, x_center, number)
+    for bbox, text, conf in detections:
+        num = extract_num(text)
+        if num is None:
+            continue
+        y = (bbox[0][1] + bbox[2][1]) / 2
+        x = (bbox[0][0] + bbox[2][0]) / 2
+        items.append((y, x, num))
+
+    if len(items) < 2:  # need at least one per row
+        return None
+
+    # Group into two rows by Y
     items.sort(key=lambda x: x[0])
-    line_threshold = 0.01 * frame_height
-    groups = []
-    current_group = [items[0]]
-    for item in items[1:]:
-        if item[0] - current_group[0][0] < line_threshold:
-            current_group.append(item)
+    y_thresh = 0.015 * frame_height
+    rows = []
+    cur = [items[0]]
+    for it in items[1:]:
+        if abs(it[0] - cur[0][0]) <= y_thresh:
+            cur.append(it)
         else:
-            groups.append(current_group)
-            current_group = [item]
-    groups.append(current_group)
+            rows.append(cur)
+            cur = [it]
+    rows.append(cur)
 
-    if len(groups) > 2:
-        groups_with_score = [(sum(len(item[2]) for item in g), g) for g in groups]
-        groups_with_score.sort(key=lambda x: x[0], reverse=True)
-        groups = [g for _, g in groups_with_score[:2]]
-        groups.sort(key=lambda g: g[0][0])
+    if len(rows) < 2:
+        return None
 
-    group_numbers = []
-    for grp in groups:
-        sorted_grp = sorted(grp, key=lambda item: item[1])
-        nums = []
-        for _, _, num_list in sorted_grp:
-            nums.extend(num_list)
-        group_numbers.append(nums)
+    # Ensure we only take first two rows
+    rows = rows[:2]
+    row_vals = []
+    for r in rows:
+        r_sorted = sorted(r, key=lambda x: x[1])
+        nums = [num for _, _, num in r_sorted]
+        row_vals.append(nums)
 
-    games_nums = None
-    points_nums = None
-    if len(group_numbers) >= 2:
-        g1, g2 = group_numbers[0], group_numbers[1]
-        g1_games_like = g1 and all(0 <= n <= 4 for n in g1)
-        g2_games_like = g2 and all(0 <= n <= 4 for n in g2)
-        if g1_games_like and not g2_games_like:
-            games_nums, points_nums = g1, g2
-        elif g2_games_like and not g1_games_like:
-            games_nums, points_nums = g2, g1
-        else:
-            games_nums, points_nums = g1, g2
-    elif len(group_numbers) == 1:
-        points_nums = group_numbers[0]
-        games_nums = []
+    # row_vals[0] -> Player 1 (top), row_vals[1] -> Player 2 (bottom)
+    p1g = row_vals[0][0] if len(row_vals[0]) >= 1 else None
+    p1p = row_vals[0][1] if len(row_vals[0]) >= 2 else None
+    p2g = row_vals[1][0] if len(row_vals[1]) >= 1 else None
+    p2p = row_vals[1][1] if len(row_vals[1]) >= 2 else None
 
-    def first_two(nums):
-        if len(nums) >= 2:
-            return nums[0], nums[1]
-        elif len(nums) == 1:
-            return nums[0], None
-        else:
-            return None, None
+    # Range validation
+    if p1g is not None and not (0 <= p1g <= 4):
+        p1g = None
+    if p2g is not None and not (0 <= p2g <= 4):
+        p2g = None
+    if p1p is not None and not (0 <= p1p <= 11):
+        p1p = None
+    if p2p is not None and not (0 <= p2p <= 11):
+        p2p = None
 
-    p1g, p2g = first_two(games_nums if games_nums is not None else [])
-    p1p, p2p = first_two(points_nums if points_nums is not None else [])
+    # Must have at least one valid games number to update anything
+    if p1g is None and p2g is None:
+        return None
 
-    return {
-        'p1_games': p1g,
-        'p2_games': p2g,
-        'p1_points': p1p,
-        'p2_points': p2p,
-    }
+    return {'p1_games': p1g, 'p1_points': p1p, 'p2_games': p2g, 'p2_points': p2p}
 
 def analyze_video(input_path, output_video_path, output_csv_path):
     model = YOLO("yolo26n-pose.pt")
@@ -177,25 +181,14 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     cap = cv2.VideoCapture(input_path)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    # Initialize EasyOCR reader for scoreboard recognition
+    fps = int(cap.get(cv2.CAP_PROP_FPS))
+    
+    # Initialize EasyOCR reader
     try:
         ocr_reader = easyocr.Reader(['en'], gpu=False)
     except Exception as e:
-        print(f"Warning: EasyOCR initialization failed ({e}). OCR will be disabled.")
+        print(f"Warning: EasyOCR init failed ({e}); OCR disabled.")
         ocr_reader = None
-    # Define region of interest for scoreboard (bottom-left area)
-    roi_x = int(width * 0.05)
-    roi_y = int(height * 0.80)
-    roi_w = int(width * 0.35)
-    roi_h = int(height * 0.15)
-    # State variables for scores
-    score_state = {
-        'p1_games': 0,
-        'p2_games': 0,
-        'p1_points': 0,
-        'p2_points': 0
-    }
-    fps = int(cap.get(cv2.CAP_PROP_FPS))
     
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if END_FRAME == 0:
@@ -209,6 +202,13 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     csv_file = open(output_csv_path, 'w', newline='')
     csv_writer = csv.writer(csv_file)
     csv_writer.writerow(['frame', 'player1_x', 'player1_y', 'player2_x', 'player2_y', 'p1_score', 'p2_score'])
+    
+    # Scoreboard ROI (bottom-left) and OCR state
+    roi_x = int(width * 0.05)
+    roi_y = int(height * 0.80)
+    roi_w = int(width * 0.35)
+    roi_h = int(height * 0.15)
+    score_state = {'p1_games': 0, 'p2_games': 0, 'p1_points': 0, 'p2_points': 0}
     
     cap.set(cv2.CAP_PROP_POS_FRAMES, START_FRAME)
     
@@ -232,12 +232,38 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                     cv2.imwrite(f"debug_scoreboard_frame_{frame_num}.jpg", roi_img)
                 try:
                     ocr_detections = ocr_reader.readtext(roi_img, detail=1, paragraph=False)
+                    # Debug: show OCR results every 100 frames
+                    if frame_num % 100 == 0:
+                        print(f"[Frame {frame_num}] OCR raw: {[(txt, round(conf,3)) for _, txt, conf in ocr_detections]}")
+                        # Also print bbox info
+                        for bbox, txt, conf in ocr_detections:
+                            y = (bbox[0][1] + bbox[2][1]) / 2
+                            x = (bbox[0][0] + bbox[2][0]) / 2
+                            print(f"  text='{txt}' x={x:.1f} y={y:.1f} conf={conf:.3f}")
                     parsed = parse_ocr_detections(ocr_detections, fh)
                     if parsed:
-                        for key in ['p1_games', 'p2_games', 'p1_points', 'p2_points']:
-                            if parsed[key] is not None:
-                                score_state[key] = parsed[key]
-                except Exception:
+                        # Debug: show raw OCR and parsed when any score is non-zero
+                        if any(parsed.get(k, 0) for k in ['p1_games', 'p1_points', 'p2_games', 'p2_points']):
+                            print(f"[Frame {frame_num}] OCR raw: {[(txt, conf) for _, txt, conf in ocr_detections]}")
+                            print(f"[Frame {frame_num}] Parsed: {parsed}")
+                        # Only update scores if they increase (monotonic - prevents OCR regressions)
+                        new_p1 = parsed.get('p1_games', score_state['p1_games'])
+                        new_p2 = parsed.get('p2_games', score_state['p2_games'])
+                        new_p1p = parsed.get('p1_points', score_state['p1_points'])
+                        new_p2p = parsed.get('p2_points', score_state['p2_points'])
+                        new_p1_calc = (new_p1 if new_p1 is not None else score_state['p1_games']) * 10 + (new_p1p if new_p1p is not None else score_state['p1_points'])
+                        new_p2_calc = (new_p2 if new_p2 is not None else score_state['p2_games']) * 10 + (new_p2p if new_p2p is not None else score_state['p2_points'])
+                        old_p1_calc = score_state['p1_games'] * 10 + score_state['p1_points']
+                        old_p2_calc = score_state['p2_games'] * 10 + score_state['p2_points']
+                        if new_p1_calc >= old_p1_calc and new_p2_calc >= old_p2_calc:
+                            for key in ['p1_games', 'p2_games', 'p1_points', 'p2_points']:
+                                if parsed[key] is not None:
+                                    score_state[key] = parsed[key]
+                            if frame_num % 100 == 0:
+                                print(f"[Frame {frame_num}] ScoreState updated: {score_state}")
+                except Exception as e:
+                    if frame_num % 100 == 0:
+                        print(f"[Frame {frame_num}] OCR error: {e}")
                     pass
         p1_calc = score_state['p1_games'] * 10 + score_state['p1_points']
         p2_calc = score_state['p2_games'] * 10 + score_state['p2_points']
