@@ -232,21 +232,12 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                     cv2.imwrite(f"debug_scoreboard_frame_{frame_num}.jpg", roi_img)
                 try:
                     ocr_detections = ocr_reader.readtext(roi_img, detail=1, paragraph=False)
-                    # Debug: show OCR results every 100 frames
+                    # Save debug image every 100 frames
                     if frame_num % 100 == 0:
-                        print(f"[Frame {frame_num}] OCR raw: {[(txt, round(conf,3)) for _, txt, conf in ocr_detections]}")
-                        # Also print bbox info
-                        for bbox, txt, conf in ocr_detections:
-                            y = (bbox[0][1] + bbox[2][1]) / 2
-                            x = (bbox[0][0] + bbox[2][0]) / 2
-                            print(f"  text='{txt}' x={x:.1f} y={y:.1f} conf={conf:.3f}")
+                        cv2.imwrite(f"debug_scoreboard_frame_{frame_num}.jpg", roi_img)
                     parsed = parse_ocr_detections(ocr_detections, fh)
                     if parsed:
-                        # Debug: show raw OCR and parsed when any score is non-zero
-                        if any(parsed.get(k, 0) for k in ['p1_games', 'p1_points', 'p2_games', 'p2_points']):
-                            print(f"[Frame {frame_num}] OCR raw: {[(txt, conf) for _, txt, conf in ocr_detections]}")
-                            print(f"[Frame {frame_num}] Parsed: {parsed}")
-                        # Only update scores if they increase (monotonic - prevents OCR regressions)
+                        # Only update scores if they increase (monotonic)
                         new_p1 = parsed.get('p1_games', score_state['p1_games'])
                         new_p2 = parsed.get('p2_games', score_state['p2_games'])
                         new_p1p = parsed.get('p1_points', score_state['p1_points'])
