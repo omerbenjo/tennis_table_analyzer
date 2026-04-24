@@ -5,6 +5,8 @@ import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 import numpy as np
 from ultralytics import YOLO
+import easyocr
+import re
 
 START_FRAME = 0
 END_FRAME = 2000
@@ -91,12 +93,108 @@ def draw_skeleton(frame, kp_data, box_coords):
                 cv2.circle(frame, (jx, jy), 5, (0, 255, 255), -1)
 
 
+def parse_ocr_detections(detections, frame_height):
+    """
+    Parse OCR detections to extract game and point scores for two players.
+    Returns a dict with keys p1_games, p2_games, p1_points, p2_points. Missing values are None.
+    """
+    items = []
+    for detection in detections:
+        bbox, text, conf = detection
+        nums = [int(s) for s in re.findall(r'\b\d+\b', text)]
+        if not nums:
+            continue
+        y_top = (bbox[0][1] + bbox[1][1]) / 2
+        x_center = (bbox[0][0] + bbox[2][0]) / 2
+        items.append((y_top, x_center, nums))
+
+    if not items:
+        return None
+
+    items.sort(key=lambda x: x[0])
+    line_threshold = 0.01 * frame_height
+    groups = []
+    current_group = [items[0]]
+    for item in items[1:]:
+        if item[0] - current_group[0][0] < line_threshold:
+            current_group.append(item)
+        else:
+            groups.append(current_group)
+            current_group = [item]
+    groups.append(current_group)
+
+    if len(groups) > 2:
+        groups_with_score = [(sum(len(item[2]) for item in g), g) for g in groups]
+        groups_with_score.sort(key=lambda x: x[0], reverse=True)
+        groups = [g for _, g in groups_with_score[:2]]
+        groups.sort(key=lambda g: g[0][0])
+
+    group_numbers = []
+    for grp in groups:
+        sorted_grp = sorted(grp, key=lambda item: item[1])
+        nums = []
+        for _, _, num_list in sorted_grp:
+            nums.extend(num_list)
+        group_numbers.append(nums)
+
+    games_nums = None
+    points_nums = None
+    if len(group_numbers) >= 2:
+        g1, g2 = group_numbers[0], group_numbers[1]
+        g1_games_like = g1 and all(0 <= n <= 4 for n in g1)
+        g2_games_like = g2 and all(0 <= n <= 4 for n in g2)
+        if g1_games_like and not g2_games_like:
+            games_nums, points_nums = g1, g2
+        elif g2_games_like and not g1_games_like:
+            games_nums, points_nums = g2, g1
+        else:
+            games_nums, points_nums = g1, g2
+    elif len(group_numbers) == 1:
+        points_nums = group_numbers[0]
+        games_nums = []
+
+    def first_two(nums):
+        if len(nums) >= 2:
+            return nums[0], nums[1]
+        elif len(nums) == 1:
+            return nums[0], None
+        else:
+            return None, None
+
+    p1g, p2g = first_two(games_nums if games_nums is not None else [])
+    p1p, p2p = first_two(points_nums if points_nums is not None else [])
+
+    return {
+        'p1_games': p1g,
+        'p2_games': p2g,
+        'p1_points': p1p,
+        'p2_points': p2p,
+    }
+
 def analyze_video(input_path, output_video_path, output_csv_path):
     model = YOLO("yolo26n-pose.pt")
     
     cap = cv2.VideoCapture(input_path)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    # Initialize EasyOCR reader for scoreboard recognition
+    try:
+        ocr_reader = easyocr.Reader(['en'], gpu=False)
+    except Exception as e:
+        print(f"Warning: EasyOCR initialization failed ({e}). OCR will be disabled.")
+        ocr_reader = None
+    # Define region of interest for scoreboard (top-center area)
+    roi_x = int(width * 0.25)
+    roi_y = int(height * 0.05)
+    roi_w = int(width * 0.5)
+    roi_h = int(height * 0.15)
+    # State variables for scores
+    score_state = {
+        'p1_games': 0,
+        'p2_games': 0,
+        'p1_points': 0,
+        'p2_points': 0
+    }
     fps = int(cap.get(cv2.CAP_PROP_FPS))
     
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -110,7 +208,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     
     csv_file = open(output_csv_path, 'w', newline='')
     csv_writer = csv.writer(csv_file)
-    csv_writer.writerow(['frame', 'player1_x', 'player1_y', 'player2_x', 'player2_y'])
+    csv_writer.writerow(['frame', 'player1_x', 'player1_y', 'player2_x', 'player2_y', 'p1_score', 'p2_score'])
     
     cap.set(cv2.CAP_PROP_POS_FRAMES, START_FRAME)
     
@@ -119,6 +217,27 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         ret, frame = cap.read()
         if not ret:
             break
+        
+        # --- Scoreboard OCR ---
+        if ocr_reader is not None:
+            fh, fw = frame.shape[:2]
+            y1 = roi_y
+            y2 = min(roi_y + roi_h, fh)
+            x1 = roi_x
+            x2 = min(roi_x + roi_w, fw)
+            if y2 > y1 and x2 > x1:
+                roi_img = frame[y1:y2, x1:x2]
+                try:
+                    ocr_detections = ocr_reader.readtext(roi_img, detail=1, paragraph=False)
+                    parsed = parse_ocr_detections(ocr_detections, fh)
+                    if parsed:
+                        for key in ['p1_games', 'p2_games', 'p1_points', 'p2_points']:
+                            if parsed[key] is not None:
+                                score_state[key] = parsed[key]
+                except Exception:
+                    pass
+        p1_calc = score_state['p1_games'] * 10 + score_state['p1_points']
+        p2_calc = score_state['p2_games'] * 10 + score_state['p2_points']
         
         results = model(frame)
         
@@ -175,19 +294,19 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         if is_valid and len(selected_players) == 2:
             p1 = selected_players[0]
             p2 = selected_players[1]
-            csv_writer.writerow([frame_num, p1[0], p1[1], p2[0], p2[1]])
+            csv_writer.writerow([frame_num, p1[0], p1[1], p2[0], p2[1], p1_calc, p2_calc])
             cv2.rectangle(frame, (p1[2], p1[3]), (p1[4], p1[5]), (0, 255, 0), 2)
             cv2.rectangle(frame, (p2[2], p2[3]), (p2[4], p2[5]), (0, 255, 0), 2)
             cv2.putText(frame, "Player 1", (p1[2], p1[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
             cv2.putText(frame, "Player 2", (p2[2], p2[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
         elif is_valid and len(selected_players) == 1:
             p1 = selected_players[0]
-            csv_writer.writerow([frame_num, p1[0], p1[1], '', ''])
+            csv_writer.writerow([frame_num, p1[0], p1[1], '', '', p1_calc, p2_calc])
             cv2.rectangle(frame, (p1[2], p1[3]), (p1[4], p1[5]), (0, 255, 0), 2)
             cv2.putText(frame, "Player 1", (p1[2], p1[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
         else:
             # Invalid frame or no players detected - write empty row, no drawing
-            csv_writer.writerow([frame_num, '', '', '', ''])
+            csv_writer.writerow([frame_num, '', '', '', '', p1_calc, p2_calc])
         
         out.write(frame)
         
@@ -202,6 +321,47 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     
     print(f"Video saved to {output_video_path}")
     print(f"CSV saved to {output_csv_path}")
+    
+    # Generate cleaned CSV with score columns preserved
+    clean_csv(output_csv_path, "player_positions_cleaned.csv")
+
+def clean_csv(input_csv, output_csv, frame_width=1920, frame_height=1080):
+    df = pd.read_csv(input_csv)
+    
+    # Keep only rows where both players have valid coordinates
+    valid_rows = df.dropna(subset=['player1_x', 'player1_y', 'player2_x', 'player2_y'])
+    
+    # Calculate X distance between players for each row
+    valid_rows['x_distance'] = abs(valid_rows['player1_x'] - valid_rows['player2_x'])
+    
+    # Minimum X distance threshold (25% of frame width)
+    min_x_distance = 0.25 * frame_width
+    
+    # Additionally filter: players should not be too close to edges simultaneously
+    margin = 0.05 * frame_width
+    valid_rows['p1_near_edge'] = (valid_rows['player1_x'] < margin) | (valid_rows['player1_x'] > frame_width - margin)
+    valid_rows['p2_near_edge'] = (valid_rows['player2_x'] < margin) | (valid_rows['player2_x'] > frame_width - margin)
+    valid_rows['both_left'] = (valid_rows['player1_x'] < frame_width * 0.3) & (valid_rows['player2_x'] < frame_width * 0.3)
+    valid_rows['both_right'] = (valid_rows['player1_x'] > frame_width * 0.7) & (valid_rows['player2_x'] > frame_width * 0.7)
+    
+    cleaned = valid_rows[
+        (valid_rows['x_distance'] >= min_x_distance) &
+        ~(valid_rows['both_left']) &
+        ~(valid_rows['both_right'])
+    ].copy()
+    
+    # Drop helper columns (preserves p1_score, p2_score)
+    cleaned = cleaned.drop(columns=['x_distance', 'p1_near_edge', 'p2_near_edge', 'both_left', 'both_right'])
+    
+    # Sort by frame number
+    cleaned = cleaned.sort_values('frame')
+    
+    print(f"Original frames: {len(df)}")
+    print(f"Valid gameplay frames: {len(cleaned)}")
+    print(f"Filtered out: {len(df) - len(cleaned)} frames (close-ups/replays)")
+    
+    cleaned.to_csv(output_csv, index=False)
+    print(f"Cleaned CSV saved to: {output_csv}")
 
 def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
     from scipy.ndimage import gaussian_filter
@@ -276,7 +436,35 @@ def generate_heatmap(csv_path, output_path, input_video_path="input.mp4"):
     
     print(f"Heatmap saved to {output_path}")
 
+def generate_score_chart(csv_path, output_path='score_chart.png'):
+    df = pd.read_csv(csv_path)
+    required_cols = ['p1_score', 'p2_score']
+    if not all(col in df.columns for col in required_cols):
+        print("Error: CSV missing required score columns.")
+        return
+    for col in required_cols:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
+    df[required_cols] = df[required_cols].ffill()
+    if len(df) >= 2000:
+        df_plot = df.iloc[::10]
+    else:
+        df_plot = df
+    plt.figure(figsize=(12, 6))
+    plt.plot(df_plot['frame'], df_plot['p1_score'], label='Player 1', color='blue', linewidth=2)
+    plt.plot(df_plot['frame'], df_plot['p2_score'], label='Player 2', color='red', linewidth=2)
+    plt.xlabel('Frame')
+    plt.ylabel('Score')
+    plt.title('Score Over Time')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150)
+    plt.close()
+    print(f"Score chart saved to {output_path}")
+
 if __name__ == "__main__":
     analyze_video("input.mp4", "output_with_detections.mp4", "player_positions.csv")
+    # Use cleaned CSV for score chart (filters out close-ups/replays)
+    generate_score_chart("player_positions_cleaned.csv", "score_chart.png")
     # Use cleaned CSV for heatmap (filtered to gameplay frames only)
     generate_heatmap("player_positions_cleaned.csv", "player_position_heatmap.png", "input.mp4")
