@@ -7,7 +7,7 @@ from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
 from ultralytics import YOLO
 import easyocr
-import re
+import re, sys
 import ssl
 import os
 import shutil
@@ -147,19 +147,19 @@ def parse_ocr_detections(detections, frame_height):
     """
     # Helper: extract ONLY digits using regex, print all detected strings for debugging
     def extract_num(text):
-        import re
+        import re, sys
         # Print every detected string for debugging
-        print(f"  OCR detected string: '{text}'")
+        print(f"  OCR detected string: '{text}'", flush=True, file=sys.stdout)
         # Apply OCR error corrections
         t_clean = text.replace('O', '0').replace('o', '0')
         t_clean = t_clean.replace('I', '1').replace('l', '1').replace('|', '1')
         t_clean = ''.join(t_clean.split())
-        # Use regex to extract ONLY digits from the string
-        # e.g., "Batra 1" -> "1", "0-0" -> "00", "Score: 15" -> "15"
-        digits = re.findall(r'\d', t_clean)
-        if digits:
-            num_str = ''.join(digits)
-            # Return as integer (could be multi-digit like 15, or single like 0)
+        # Use regex to extract ALL digit sequences, take the LAST one (crucial for "Batra 1")
+        # e.g., "Batra 1" -> ["1"], "0-0" -> ["0", "0"], "Score: 15" -> ["15"]
+        numbers = re.findall(r'\d+', t_clean)
+        if numbers:
+            num_str = numbers[-1]
+            # Take the last number (splits names from scores: "Batra 1" -> "1")
             return int(num_str)
         return None
 
@@ -328,7 +328,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     # Scoreboard ROI (bottom-left where numbers are) - TIGHTER FOCUS on blue score boxes
     roi_x = int(width * 0.02)
     roi_y = int(height * 0.85)
-    roi_w = int(width * 0.12)   # Narrower - focus ONLY on digit boxes, exclude player names
+    roi_w = int(width * 0.18)   # Wider - ensures all digits visible, may include names
     roi_h = int(height * 0.12)  # Slightly shorter
     score_state = {'p1_games': 0, 'p2_games': 0, 'p1_points': 0, 'p2_points': 0}
     last_known_score = {'p1_games': 0, 'p2_games': 0, 'p1_points': 0, 'p2_points': 0}
