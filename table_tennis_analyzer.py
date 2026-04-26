@@ -140,32 +140,29 @@ def draw_skeleton(frame, kp_data, box_coords):
 
 def parse_ocr_detections(detections, frame_height):
     """
-    Row-based scoreboard parsing.
-    Scoreboard has two rows (top = Player 1, bottom = Player 2).
-    Within each row, numbers appear left-to-right as: [Games] [Points].
+    Row-based scoreboard parsing with spatial column logic.
+    Scoreboard has two columns: LEFT 60% = Games, RIGHT 40% = Points.
+    Within each column, numbers appear top-to-bottom as: [Player1] [Player2].
     Returns dict with p1_games, p1_points, p2_games, p2_points (None if not detected).
     """
     # Helper: extract ONLY digits using regex, print all detected strings for debugging
     def extract_num(text):
         import re, sys
-        # Print every detected string for debugging
+        # Print every detected string for debugging (flush for real-time output)
         print(f"  OCR detected string: '{text}'", flush=True, file=sys.stdout)
         # Apply OCR error corrections
-        t_clean = text.replace('O', '0').replace('o', '0')
-        t_clean = t_clean.replace('I', '1').replace('l', '1').replace('|', '1')
-        t_clean = ''.join(t_clean.split())
-        # Use regex to extract ALL digit sequences, take the LAST one (crucial for "Batra 1")
-        # e.g., "Batra 1" -> ["1"], "0-0" -> ["0", "0"], "Score: 15" -> ["15"]
-        numbers = re.findall(r'\d+', t_clean)
+        t_clean = text.replace("O", "0").replace("o", "0")
+        t_clean = t_clean.replace("I", "1").replace("l", "1").replace("|", "1")
+        t_clean = "".join(t_clean.split())
+        # Use regex to extract ALL digit sequences, take the LAST one
+        numbers = re.findall(r"\d+", t_clean)
         if numbers:
             num_str = numbers[-1]
-            # Take the last number (splits names from scores: "Batra 1" -> "1")
             return int(num_str)
         return None
 
     items = []  # (y_center, x_center, number)
     for bbox, text, conf in detections:
-        # Ignore low-confidence detections
         if conf < 0.5:
             continue
         num = extract_num(text)
@@ -175,11 +172,11 @@ def parse_ocr_detections(detections, frame_height):
         x = (bbox[0][0] + bbox[2][0]) / 2
         items.append((y, x, num))
 
-    if len(items) < 2:  # need at least one per row
+    if len(items) < 2:
         return None
 
-    # Group into two rows by Y
     items.sort(key=lambda x: x[0])
+
     y_thresh = 0.015 * frame_height
     rows = []
     cur = [items[0]]
@@ -193,39 +190,29 @@ def parse_ocr_detections(detections, frame_height):
 
     if len(rows) < 2:
         return None
-
-    # Ensure we only take first two rows
     rows = rows[:2]
-    row_vals = []
-    for r in rows:
-        r_sorted = sorted(r, key=lambda x: x[1])
-        nums = [num for _, _, num in r_sorted]
-        row_vals.append(nums)
 
-    # row_vals[0] -> Player 1 (top), row_vals[1] -> Player 2 (bottom)
-    p1g = row_vals[0][0] if len(row_vals[0]) >= 1 else None
-    p1p = row_vals[0][1] if len(row_vals[0]) >= 2 else None
-    p2g = row_vals[1][0] if len(row_vals[1]) >= 1 else None
-    p2p = row_vals[1][1] if len(row_vals[1]) >= 2 else None
+    all_x = [it[1] for it in items]
+    if len(all_x) < 2:
+        return None
+    x_min, x_max = min(all_x), max(all_x)
+    x_range = x_max - x_min
+    if x_range < 1:
+        return None
+    x_split = x_min + 0.60 * x_range
 
-    # Relaxed validation: allow points up to 21 (for different match types)
-    # Games can go up to 21 as well for extended matches
-    if p1g is not None and not (0 <= p1g <= 21):
-        p1g = None
-    if p2g is not None and not (0 <= p2g <= 21):
-        p2g = None
-    if p1p is not None and not (0 <= p1p <= 21):
-        p1p = None
-    if p2p is not None and not (0 <= p2p <= 21):
-        p2p = None
+    result = {}
+    for row_idx, row in enumerate(rows):
+        player_key = "p1" if row_idx == 0 else "p2"
+        games = [it[2] for it in row if it[1] <= x_split]
+        points = [it[2] for it in row if it[1] > x_split]
+        result[f"{player_key}_games"] = games[0] if games else None
+        result[f"{player_key}_points"] = points[0] if points else None
 
-    # Must have at least one valid games number to update anything
-    if p1g is None and p2g is None:
+    if result["p1_games"] is None and result["p2_games"] is None:
         return None
 
-    return {'p1_games': p1g, 'p1_points': p1p, 'p2_games': p2g, 'p2_points': p2p}
-
-
+    return result
 def _preprocess_roi_for_ocr(roi_img):
     """
     Pre-process ROI before OCR to improve digit recognition.
@@ -283,14 +270,32 @@ def _update_score_with_confidence(parsed, score_state, last_known_score):
         p2_jump = new_p2_calc - old_p2_calc
 
         if p1_jump <= 11 and p2_jump <= 11:
-            # Update scores
+            # Update scores - only update last_known_score when we have valid column mapping
             for key in ['p1_games', 'p2_games', 'p1_points', 'p2_points']:
                 if parsed[key] is not None:
                     score_state[key] = parsed[key]
             last_known_score.update(score_state)
             return True
-    return False
-
+        else:
+            print(f"REJECTED: Score jump too large - P1: {p1_jump}, P2: {p2_jump}. Detected P1:{new_p1_calc} P2:{new_p2_calc} but current P1:{old_p1_calc} P2:{old_p2_calc}. Check if columns are swapped.", flush=True)
+            return False
+    else:
+        # Log rejection reason
+        reasons = []
+        if new_p1_calc < old_p1_calc:
+            reasons.append(f"P1 decreased {old_p1_calc}->{new_p1_calc}")
+        if new_p2_calc < old_p2_calc:
+            reasons.append(f"P2 decreased {old_p2_calc}->{new_p2_calc}")
+        if new_p1 < score_state['p1_games']:
+            reasons.append(f"P1 games decreased")
+        if new_p2 < score_state['p2_games']:
+            reasons.append(f"P2 games decreased")
+        if new_p1p < score_state['p1_points']:
+            reasons.append(f"P1 points decreased")
+        if new_p2p < score_state['p2_points']:
+            reasons.append(f"P2 points decreased")
+        print(f"REJECTED: {'; '.join(reasons)}. Detected P1:{new_p1_calc} P2:{new_p2_calc} but current P1:{old_p1_calc} P2:{old_p2_calc}. Check if columns are swapped.", flush=True)
+        return False
 
 def analyze_video(input_path, output_video_path, output_csv_path):
     # Use YOLOv11 for player detection
@@ -360,8 +365,8 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         if not ret:
             break
 
-        # --- Scoreboard OCR (every 30 frames for speed) ---
-        if ocr_reader is not None and frame_num % 30 == 0:
+        # --- Scoreboard OCR (every 15 frames for faster detection) ---
+        if ocr_reader is not None and frame_num % 15 == 0:
             fh, fw = frame.shape[:2]
             y1 = roi_y
             y2 = min(roi_y + roi_h, fh)
