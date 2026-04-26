@@ -145,13 +145,22 @@ def parse_ocr_detections(detections, frame_height):
     Within each row, numbers appear left-to-right as: [Games] [Points].
     Returns dict with p1_games, p1_points, p2_games, p2_points (None if not detected).
     """
-    # Helper: accept only if text is purely digits after OCR-error correction
+    # Helper: extract ONLY digits using regex, print all detected strings for debugging
     def extract_num(text):
-        t = text.replace('O', '0').replace('o', '0')
-        t = t.replace('I', '1').replace('l', '1').replace('|', '1')
-        t = ''.join(t.split())
-        if t.isdigit():
-            return int(t)
+        import re
+        # Print every detected string for debugging
+        print(f"  OCR detected string: '{text}'")
+        # Apply OCR error corrections
+        t_clean = text.replace('O', '0').replace('o', '0')
+        t_clean = t_clean.replace('I', '1').replace('l', '1').replace('|', '1')
+        t_clean = ''.join(t_clean.split())
+        # Use regex to extract ONLY digits from the string
+        # e.g., "Batra 1" -> "1", "0-0" -> "00", "Score: 15" -> "15"
+        digits = re.findall(r'\d', t_clean)
+        if digits:
+            num_str = ''.join(digits)
+            # Return as integer (could be multi-digit like 15, or single like 0)
+            return int(num_str)
         return None
 
     items = []  # (y_center, x_center, number)
@@ -316,10 +325,10 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     csv_writer = csv.writer(csv_file)
     csv_writer.writerow(['frame', 'player1_x', 'player1_y', 'player2_x', 'player2_y', 'ball_x', 'ball_y', 'p1_score', 'p2_score'])
 
-    # Scoreboard ROI (bottom-left where numbers are) and OCR state
+    # Scoreboard ROI (bottom-left where numbers are) - TIGHTER FOCUS on blue score boxes
     roi_x = int(width * 0.02)
     roi_y = int(height * 0.85)
-    roi_w = int(width * 0.28)
+    roi_w = int(width * 0.12)   # Narrower - focus ONLY on digit boxes, exclude player names
     roi_h = int(height * 0.12)  # Slightly shorter
     score_state = {'p1_games': 0, 'p2_games': 0, 'p1_points': 0, 'p2_points': 0}
     last_known_score = {'p1_games': 0, 'p2_games': 0, 'p1_points': 0, 'p2_points': 0}
@@ -375,9 +384,9 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                 except Exception:
                     pass
 
-        # Use last known score for frames without OCR
-        p1_calc = score_state['p1_games'] * 10 + score_state['p1_points']
-        p2_calc = score_state['p2_games'] * 10 + score_state['p2_points']
+        # Use last known score for frames without OCR (persist between detections)
+        p1_calc = last_known_score['p1_games'] * 10 + last_known_score['p1_points']
+        p2_calc = last_known_score['p2_games'] * 10 + last_known_score['p2_points']
 
         # --- Ball Detection (every N frames) ---
         ball_x, ball_y = None, None
@@ -389,7 +398,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                 rf = Roboflow(api_key=ROBOFLOW_API_KEY)
                 project = rf.workspace("omers-workspace-9riz7").project("my-first-project-emlbz")
                 ball_api = project.version(1).model
-                result = ball_api.predict(frame, confidence=40, overlap=30)
+                result = ball_api.predict(frame, confidence=25, overlap=30)
                 if isinstance(result, list):
                     if len(result) > 0:
                         predictions = result[0].json() if hasattr(result[0], 'json') else result[0]
@@ -404,10 +413,11 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                         pred = max(preds, key=lambda p: p.get('confidence', 0))
                         ball_x = pred.get('x')
                         ball_y = pred.get('y')
+                        conf = pred.get('confidence', 0)
                         if ball_x is not None and ball_y is not None:
                             last_ball_pos = (ball_x, ball_y)
                             roboflow_detected = True
-                            print(f"Ball detected (Roboflow API) at: {ball_x}, {ball_y}")
+                            print(f"Ball found at ({ball_x:.1f}, {ball_y:.1f}) with confidence {conf:.2f}")
             except Exception:
                 pass
 
@@ -430,17 +440,13 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                                 ball_x = (x1 + x2) / 2
                                 ball_y = (y1 + y2) / 2
                                 last_ball_pos = (ball_x, ball_y)
-                                print(f"Ball detected (local model) at: {ball_x}, {ball_y}")
+                                print(f"Ball found at ({ball_x:.1f}, {ball_y:.1f}) with confidence {best_conf:.2f}")
                 except Exception:
                     pass
 
         # Use last known ball position if not detected this frame
         if ball_x is None and ball_y is None and last_ball_pos is not None:
             ball_x, ball_y = last_ball_pos
-
-        # --- Ball Visualization: Draw ball on frame ---
-        if ball_x is not None and ball_y is not None:
-            cv2.circle(frame, (int(ball_x), int(ball_y)), 12, (0, 255, 0), -1)
 
         # --- Player Detection (YOLOv11) ---
         results = model(frame)
@@ -509,6 +515,10 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         # Score overlay on video
         cv2.putText(frame, f"P1: {p1_calc}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 0), 3)
         cv2.putText(frame, f"P2: {p2_calc}", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 255), 3)
+
+        # --- Ball Visualization: Draw ball on frame (on top of all other overlays) ---
+        if ball_x is not None and ball_y is not None:
+            cv2.circle(frame, (int(ball_x), int(ball_y)), 15, (0, 255, 0), -1)
 
         # Clean Loop: Removed cv2.imwrite from inside main loop
 
