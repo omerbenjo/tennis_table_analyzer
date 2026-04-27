@@ -54,7 +54,7 @@ def cleanup_debug_files():
 cleanup_debug_files()
 
 START_FRAME = 0
-END_FRAME = 3000
+END_FRAME = 600
 
 SKELETON_CONNECTIONS = [
     ([0, 1], (255, 0, 0)),      # nose -> left_eye (blue)
@@ -163,7 +163,7 @@ def parse_ocr_detections(detections, frame_height):
 
     items = []  # (y_center, x_center, number)
     for bbox, text, conf in detections:
-        if conf < 0.5:
+        if conf < 0.30:  # Lowered threshold for better OCR recall
             continue
         num = extract_num(text)
         if num is None:
@@ -216,23 +216,24 @@ def parse_ocr_detections(detections, frame_height):
 def _preprocess_roi_for_ocr(roi_img):
     """
     Pre-process ROI before OCR to improve digit recognition.
-    Applies grayscale conversion, Gaussian blur, adaptive thresholding,
+    Applies grayscale conversion, thresholding with THRESH_BINARY_INV
+    (makes blue background white and white digits black - classic OCR trick),
     and 2x upscaling to enhance small digit recognition.
     """
     # Convert to grayscale
     gray = cv2.cvtColor(roi_img, cv2.COLOR_BGR2GRAY)
     # Apply Gaussian blur to reduce noise
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-    # Apply adaptive threshold to make digits stand out
-    thresh = cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                   cv2.THRESH_BINARY, 11, 2)
+    # Apply binary threshold with inversion: blue background becomes white,
+    # white digits become black - ideal for OCR
+    _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     # Upscale by 2x to help OCR recognize small digits
     h, w = thresh.shape
     upscaled = cv2.resize(thresh, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
     return upscaled
 
 
-def _update_score_with_confidence(parsed, score_state, last_known_score):
+def _update_score_with_confidence(parsed, score_state, last_known_score, frame_num, last_detected, last_detected_frame):
     """
     Confidence-based score update with monotonic logic.
     Handles OCR glitches by checking if the new score is plausible
@@ -323,7 +324,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     else:
         end_frame = min(END_FRAME, total_frames)
 
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    fourcc = cv2.VideoWriter_fourcc(*'avc1')
     out = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
 
     csv_file = open(output_csv_path, 'w', newline='')
@@ -332,15 +333,22 @@ def analyze_video(input_path, output_video_path, output_csv_path):
 
     # Scoreboard ROI (bottom-left where numbers are) - TIGHTER FOCUS on blue score boxes
     roi_x = int(width * 0.02)
-    roi_y = int(height * 0.85)
-    roi_w = int(width * 0.18)   # Wider - ensures all digits visible, may include names
-    roi_h = int(height * 0.12)  # Slightly shorter
+    roi_y = int(height * 0.80)
+    roi_w = int(width * 0.22)   # Increased to give numbers more space
+    roi_h = int(height * 0.15)  # Increased to prevent cutting off digits
     score_state = {'p1_games': 0, 'p2_games': 0, 'p1_points': 0, 'p2_points': 0}
     last_known_score = {'p1_games': 0, 'p2_games': 0, 'p1_points': 0, 'p2_points': 0}
+    # Temporal smoothing: track last detected numbers for consecutive frame validation
+    last_detected = {'p1_games': None, 'p2_games': None, 'p1_points': None, 'p2_points': None}
+    last_detected_frame = {'p1_games': -100, 'p2_games': -100, 'p1_points': -100, 'p2_points': -100}
 
-    # Ball tracking state - using local YOLOv11 model instead of Roboflow API
+    # Ball tracking state
     last_ball_pos = None
+    ball_trail = []  # For trajectory trail effect
     ball_detection_interval = 2  # frames between ball detections
+    # Ball speed tracking
+    prev_ball_pos = None
+    pixels_per_meter = width / 1.525  # Table width is 1.525m
 
     # Try to load a local ball detection model (YOLOv11) as fallback
     ball_model = None
@@ -365,8 +373,8 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         if not ret:
             break
 
-        # --- Scoreboard OCR (every 15 frames for faster detection) ---
-        if ocr_reader is not None and frame_num % 15 == 0:
+        # --- Scoreboard OCR (every 30 frames for speed) ---
+        if ocr_reader is not None and frame_num % 30 == 0:
             fh, fw = frame.shape[:2]
             y1 = roi_y
             y2 = min(roi_y + roi_h, fh)
@@ -377,7 +385,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                 # OCR Pre-processing: grayscale + threshold before calling readtext
                 roi_processed = _preprocess_roi_for_ocr(roi_img)
                 # Save debug images (both raw and pre-processed) for Frame 0 and every 500 frames
-                if frame_num == 0 or frame_num % 500 == 0:
+                if True:  # Save every OCR attempt for debugging
                     cv2.imwrite(os.path.join(raw_roi_dir, f"debug_scoreboard_raw_frame_{frame_num}.jpg"), roi_img)
                     cv2.imwrite(os.path.join(processed_roi_dir, f"debug_scoreboard_thresh_frame_{frame_num}.jpg"), roi_processed)
                 try:
@@ -385,7 +393,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                     parsed = parse_ocr_detections(ocr_detections, fh)
                     if parsed:
                         # Confidence-based update with monotonic logic
-                        _update_score_with_confidence(parsed, score_state, last_known_score)
+                        _update_score_with_confidence(parsed, score_state, last_known_score, frame_num, last_detected, last_detected_frame)
                 except Exception:
                     pass
 
@@ -396,40 +404,10 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         # --- Ball Detection (every N frames) ---
         ball_x, ball_y = None, None
         if frame_num % ball_detection_interval == 0:
-            # Priority 1: Try Roboflow API first (preferred method)
-            roboflow_detected = False
-            try:
-                from roboflow import Roboflow
-                rf = Roboflow(api_key=ROBOFLOW_API_KEY)
-                project = rf.workspace("omers-workspace-9riz7").project("my-first-project-emlbz")
-                ball_api = project.version(1).model
-                result = ball_api.predict(frame, confidence=25, overlap=30)
-                if isinstance(result, list):
-                    if len(result) > 0:
-                        predictions = result[0].json() if hasattr(result[0], 'json') else result[0]
-                elif hasattr(result, 'json'):
-                    predictions = result.json()
-                else:
-                    predictions = result
-
-                if isinstance(predictions, dict) and 'predictions' in predictions:
-                    preds = predictions['predictions']
-                    if len(preds) > 0:
-                        pred = max(preds, key=lambda p: p.get('confidence', 0))
-                        ball_x = pred.get('x')
-                        ball_y = pred.get('y')
-                        conf = pred.get('confidence', 0)
-                        if ball_x is not None and ball_y is not None:
-                            last_ball_pos = (ball_x, ball_y)
-                            roboflow_detected = True
-                            print(f"Ball found at ({ball_x:.1f}, {ball_y:.1f}) with confidence {conf:.2f}")
-            except Exception:
-                pass
-
-            # Priority 2: Fallback to local YOLOv11 model if Roboflow didn't detect
-            if not roboflow_detected and ball_model is not None:
+            # Use local YOLOv11 model for fast ball detection (no API calls)
+            if ball_model is not None:
                 try:
-                    results = ball_model(frame, conf=0.3, iou=0.5)
+                    results = ball_model(frame, conf=0.25, iou=0.5, verbose=False)
                     if results and len(results) > 0:
                         result = results[0]
                         if result.boxes is not None and len(result.boxes) > 0:
@@ -440,18 +418,36 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                                 if conf > best_conf:
                                     best_conf = conf
                                     best_box = box
-                            if best_box is not None:
+                            if best_box is not None and best_conf >= 0.25:
                                 x1, y1, x2, y2 = best_box.xyxy[0].cpu().numpy()
                                 ball_x = (x1 + x2) / 2
                                 ball_y = (y1 + y2) / 2
                                 last_ball_pos = (ball_x, ball_y)
-                                print(f"Ball found at ({ball_x:.1f}, {ball_y:.1f}) with confidence {best_conf:.2f}")
-                except Exception:
+                                if frame_num % 100 == 0:
+                                    print(f"Ball found at ({ball_x:.1f}, {ball_y:.1f}) conf={best_conf:.2f}")
+                except Exception as e:
+                    if frame_num % 500 == 0:
+                        print(f"Ball detection error: {e}")
                     pass
 
+            # Priority 2: Fallback to local YOLOv11 model if Roboflow didn't detect
         # Use last known ball position if not detected this frame
         if ball_x is None and ball_y is None and last_ball_pos is not None:
             ball_x, ball_y = last_ball_pos
+
+        # --- Ball Speed Calculation ---
+        ball_speed_kmh = None
+        if ball_x is not None and ball_y is not None:
+            if prev_ball_pos is not None:
+                # Calculate pixel distance moved
+                dx = ball_x - prev_ball_pos[0]
+                dy = ball_y - prev_ball_pos[1]
+                pixel_distance = (dx**2 + dy**2)**0.5
+                # Convert to meters (table width = 1.525m)
+                meters_per_frame = pixel_distance / pixels_per_meter
+                # Convert to km/h: meters/frame * (fps frames/sec) * (3600 sec/hour) / 1000
+                ball_speed_kmh = meters_per_frame * fps * 3.6
+            prev_ball_pos = (ball_x, ball_y)
 
         # --- Player Detection (YOLOv11) ---
         results = model(frame)
@@ -505,32 +501,137 @@ def analyze_video(input_path, output_video_path, output_csv_path):
             p1 = selected_players[0]
             p2 = selected_players[1]
             csv_writer.writerow([frame_num, p1[0], p1[1], p2[0], p2[1], ball_x, ball_y, p1_calc, p2_calc])
-            cv2.rectangle(frame, (p1[2], p1[3]), (p1[4], p1[5]), (0, 255, 0), 2)
-            cv2.rectangle(frame, (p2[2], p2[3]), (p2[4], p2[5]), (0, 255, 0), 2)
-            cv2.putText(frame, "Player 1", (p1[2], p1[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-            cv2.putText(frame, "Player 2", (p2[2], p2[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+            
+            # FPS-Style Corner Bounding Boxes (Warzone style)
+            corner_len = 25
+            line_width = 3
+            
+            # Player 1 - Neon Green (#39FF14)
+            neon_green = (0, 255, 0)
+            x1, y1, x2, y2 = p1[2], p1[3], p1[4], p1[5]
+            # Top-left corner
+            cv2.line(frame, (x1, y1), (x1 + corner_len, y1), neon_green, line_width)
+            cv2.line(frame, (x1, y1), (x1, y1 + corner_len), neon_green, line_width)
+            # Top-right corner
+            cv2.line(frame, (x2, y1), (x2 - corner_len, y1), neon_green, line_width)
+            cv2.line(frame, (x2, y1), (x2, y1 + corner_len), neon_green, line_width)
+            # Bottom-left corner
+            cv2.line(frame, (x1, y2), (x1 + corner_len, y2), neon_green, line_width)
+            cv2.line(frame, (x1, y2), (x1, y2 - corner_len), neon_green, line_width)
+            # Bottom-right corner
+            cv2.line(frame, (x2, y2), (x2 - corner_len, y2), neon_green, line_width)
+            cv2.line(frame, (x2, y2), (x2, y2 - corner_len), neon_green, line_width)
+            # Filled ID tag above head
+            tag_w, tag_h = 70, 24
+            tag_x = x1 + (x2 - x1) // 2 - tag_w // 2
+            tag_y = y1 - 10
+            cv2.rectangle(frame, (tag_x, tag_y - tag_h), (tag_x + tag_w, tag_y), (0, 200, 0), -1)
+            cv2.putText(frame, "P1", (tag_x + tag_w // 2 - 8, tag_y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            
+            # Player 2 - Electric Blue (#7DF9FF)
+            electric_blue = (255, 165, 0)  # OpenCV BGR: blue=255, green=165, red=0
+            x1, y1, x2, y2 = p2[2], p2[3], p2[4], p2[5]
+            # Top-left corner
+            cv2.line(frame, (x1, y1), (x1 + corner_len, y1), electric_blue, line_width)
+            cv2.line(frame, (x1, y1), (x1, y1 + corner_len), electric_blue, line_width)
+            # Top-right corner
+            cv2.line(frame, (x2, y1), (x2 - corner_len, y1), electric_blue, line_width)
+            cv2.line(frame, (x2, y1), (x2, y1 + corner_len), electric_blue, line_width)
+            # Bottom-left corner
+            cv2.line(frame, (x1, y2), (x1 + corner_len, y2), electric_blue, line_width)
+            cv2.line(frame, (x1, y2), (x1, y2 - corner_len), electric_blue, line_width)
+            # Bottom-right corner
+            cv2.line(frame, (x2, y2), (x2 - corner_len, y2), electric_blue, line_width)
+            cv2.line(frame, (x2, y2), (x2, y2 - corner_len), electric_blue, line_width)
+            # Filled ID tag above head
+            tag_x = x1 + (x2 - x1) // 2 - tag_w // 2
+            tag_y = y1 - 10
+            cv2.rectangle(frame, (tag_x, tag_y - tag_h), (tag_x + tag_w, tag_y), (200, 100, 0), -1)
+            cv2.putText(frame, "P2", (tag_x + tag_w // 2 - 8, tag_y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            
         elif is_valid and len(selected_players) == 1:
             p1 = selected_players[0]
             csv_writer.writerow([frame_num, p1[0], p1[1], '', '', ball_x, ball_y, p1_calc, p2_calc])
-            cv2.rectangle(frame, (p1[2], p1[3]), (p1[4], p1[5]), (0, 255, 0), 2)
-            cv2.putText(frame, "Player 1", (p1[2], p1[3] - 10), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+            # Single player - still draw FPS corners
+            corner_len = 25
+            line_width = 3
+            neon_green = (0, 255, 0)
+            x1, y1, x2, y2 = p1[2], p1[3], p1[4], p1[5]
+            cv2.line(frame, (x1, y1), (x1 + corner_len, y1), neon_green, line_width)
+            cv2.line(frame, (x1, y1), (x1, y1 + corner_len), neon_green, line_width)
+            cv2.line(frame, (x2, y1), (x2 - corner_len, y1), neon_green, line_width)
+            cv2.line(frame, (x2, y1), (x2, y1 + corner_len), neon_green, line_width)
+            cv2.line(frame, (x1, y2), (x1 + corner_len, y2), neon_green, line_width)
+            cv2.line(frame, (x1, y2), (x1, y2 - corner_len), neon_green, line_width)
+            cv2.line(frame, (x2, y2), (x2 - corner_len, y2), neon_green, line_width)
+            cv2.line(frame, (x2, y2), (x2, y2 - corner_len), neon_green, line_width)
+            tag_w, tag_h = 70, 24
+            tag_x = x1 + (x2 - x1) // 2 - tag_w // 2
+            tag_y = y1 - 10
+            cv2.rectangle(frame, (tag_x, tag_y - tag_h), (tag_x + tag_w, tag_y), (0, 200, 0), -1)
+            cv2.putText(frame, "P1", (tag_x + tag_w // 2 - 8, tag_y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         else:
             csv_writer.writerow([frame_num, '', '', '', '', ball_x, ball_y, p1_calc, p2_calc])
 
-        # Score overlay on video
-        cv2.putText(frame, f"P1: {p1_calc}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 0), 3)
-        cv2.putText(frame, f"P2: {p2_calc}", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 255), 3)
-
-        # --- Ball Visualization: Draw ball on frame (on top of all other overlays) ---
+        # --- Professional HUD: Semi-transparent dark grey scoreboard (Top-Left) ---
+        # Create overlay for HUD
+        hud_height = 120
+        hud_width = 300
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (10, 10), (10 + hud_width, 10 + hud_height), (30, 30, 30), -1)
+        cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
+        
+        # High-contrast white text for names and scores
+        cv2.putText(frame, "[P1] BATRA", (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        cv2.putText(frame, "[P2] SUH", (20, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        
+        # Score values in bright green/red
+        cv2.putText(frame, f"{p1_calc}", (180, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        cv2.putText(frame, f"{p2_calc}", (180, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 100, 255), 2)
+        
+        # Ball Speed display (only when ball is in active play)
+        if ball_speed_kmh is not None and ball_speed_kmh > 5:  # Only show when moving fast enough
+            cv2.putText(frame, f"Ball Speed: {ball_speed_kmh:.1f} km/h", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
+        
+        # Frame counter
+        cv2.putText(frame, f"Frame: {frame_num}", (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
+        
+        # Auto-save every 1000 frames for crash recovery
+        if frame_num % 1000 == 0 and frame_num > 0:
+            csv_file.flush()
+            try:
+                generate_score_chart(output_csv_path, f"progress_chart_frame_{frame_num}.png")
+                print(f"Auto-saved progress at frame {frame_num}")
+            except Exception as e:
+                print(f"Auto-save warning: {e}")
+        
+        # Ball position trail (last 3 positions with decreasing opacity)
         if ball_x is not None and ball_y is not None:
-            cv2.circle(frame, (int(ball_x), int(ball_y)), 15, (0, 255, 0), -1)
+            # Add current position to trail
+            ball_trail.append((int(ball_x), int(ball_y)))
+            if len(ball_trail) > 3:
+                ball_trail.pop(0)
+            
+            # Draw trail (older positions with lower opacity)
+            for i, (trail_x, trail_y) in enumerate(ball_trail[:-1]):
+                alpha = 0.3 * (i + 1) / len(ball_trail)  # Decreasing opacity
+                radius = max(1, 10 - i * 3)
+                overlay_trail = frame.copy()
+                cv2.circle(overlay_trail, (trail_x, trail_y), radius, (0, 255, 0), -1)
+                cv2.addWeighted(overlay_trail, alpha, frame, 1 - alpha, 0, frame)
+            
+            # Ball Halo: White 2px outer ring + Green fill
+            cv2.circle(frame, (int(ball_x), int(ball_y)), 14, (255, 255, 255), 2)  # White ring
+            cv2.circle(frame, (int(ball_x), int(ball_y)), 12, (0, 255, 0), -1)  # Green fill
+        else:
+            ball_trail = []
 
-        # Clean Loop: Removed cv2.imwrite from inside main loop
-
+        # Write frame to output video
         out.write(frame)
 
-        if frame_num % 50 == 0:
-            print(f"Processed frame {frame_num}/{end_frame}")
+        # Log progress every 100 frames
+        if frame_num % 100 == 0:
+            print(f"Frame {frame_num} written to video", flush=True)
 
         frame_num += 1
 
@@ -753,10 +854,10 @@ def generate_score_chart(csv_path, output_path='score_chart.png'):
 
 
 if __name__ == "__main__":
-    analyze_video("input.mp4", "output_with_detections.mp4", "player_positions.csv")
+    analyze_video("input.mp4", "UI_Design_Test.mp4", "player_positions.csv")
     # Use cleaned CSV for score chart (filters out close-ups/replays)
     generate_score_chart("player_positions_cleaned.csv", "score_chart.png")
     # Use cleaned CSV for player position heatmap (filtered to gameplay frames only)
-    generate_heatmap("player_positions_cleaned.csv", "player_position_heatmap.png", "input.mp4")
+    generate_heatmap("player_positions_cleaned.csv", "player_heatmap.png", "input.mp4")
     # Use cleaned CSV for ball heatmap (filtered to gameplay frames only)
     generate_ball_heatmap("player_positions_cleaned.csv", "ball_heatmap.png", "input.mp4")
