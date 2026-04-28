@@ -350,6 +350,17 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     prev_ball_pos = None
     pixels_per_meter = width / 1.525  # Table width is 1.525m
 
+    # Initialize Roboflow API client for ball detection (primary)
+    roboflow_client = None
+    try:
+        rf = Roboflow(api_key=ROBOFLOW_API_KEY)
+        # Use workspace 'omers-workspace-9riz7', project 'my-first-project-emlbz' version 1
+        project = rf.workspace('omers-workspace-9riz7').project('my-first-project-emlbz')
+        roboflow_client = project.version(1).model
+        print("Roboflow API client initialized for ball detection")
+    except Exception as e:
+        print(f"Warning: Roboflow API initialization failed ({e}). Will rely on local fallback only.")
+
     # Try to load a local ball detection model (YOLOv11) as fallback
     ball_model = None
     try:
@@ -357,7 +368,7 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         ball_model.to(device)
         print("Local YOLOv11 model loaded for ball detection (fallback)")
     except Exception as e:
-        print(f"Local ball model not available ({e}). Will use Roboflow API if available.")
+        print(f"Local ball model not available ({e}). Roboflow API will be the only ball detection method.")
         ball_model = None
 
     # Batch frame buffer for API-based ball detection
@@ -404,35 +415,62 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         # --- Ball Detection (every N frames) ---
         ball_x, ball_y = None, None
         if frame_num % ball_detection_interval == 0:
-            # Use local YOLOv11 model for fast ball detection (no API calls)
-            if ball_model is not None:
+            # Priority 1: Try Roboflow API first
+            if roboflow_client is not None:
                 try:
-                    results = ball_model(frame, conf=0.25, iou=0.5, verbose=False)
-                    if results and len(results) > 0:
-                        result = results[0]
-                        if result.boxes is not None and len(result.boxes) > 0:
-                            best_box = None
-                            best_conf = 0
-                            for box in result.boxes:
-                                conf = box.conf.cpu().numpy()[0]
-                                if conf > best_conf:
-                                    best_conf = conf
-                                    best_box = box
-                            if best_box is not None and best_conf >= 0.25:
-                                x1, y1, x2, y2 = best_box.xyxy[0].cpu().numpy()
-                                ball_x = (x1 + x2) / 2
-                                ball_y = (y1 + y2) / 2
-                                last_ball_pos = (ball_x, ball_y)
-                                if frame_num % 100 == 0:
-                                    print(f"Ball found at ({ball_x:.1f}, {ball_y:.1f}) conf={best_conf:.2f}")
+                    # Roboflow inference - returns list of predictions
+                    predictions = roboflow_client.predict(frame, confidence=0.25, overlap=0.5).json()
+                    # Extract predictions
+                    if 'predictions' in predictions and len(predictions['predictions']) > 0:
+                        # Find best ball detection (highest confidence)
+                        best_pred = None
+                        best_conf = 0
+                        for pred in predictions['predictions']:
+                            # Roboflow returns class info; look for 'ball' class
+                            class_name = pred.get('class', '')
+                            conf = pred.get('confidence', 0)
+                            if 'ball' in class_name.lower() and conf > best_conf:
+                                best_conf = conf
+                                best_pred = pred
+                        if best_pred is not None:
+                            # Roboflow returns x, y as center coordinates
+                            ball_x = best_pred['x']
+                            ball_y = best_pred['y']
+                            last_ball_pos = (ball_x, ball_y)
+                            if frame_num % 100 == 0:
+                                print(f"Ball found via Roboflow API at ({ball_x:.1f}, {ball_y:.1f}) conf={best_conf:.2f}")
                 except Exception as e:
                     if frame_num % 500 == 0:
-                        print(f"Ball detection error: {e}")
-                    pass
+                        print(f"Roboflow API error: {e}")
 
             # Priority 2: Fallback to local YOLOv11 model if Roboflow didn't detect
+            if ball_x is None or ball_y is None:
+                if ball_model is not None:
+                    try:
+                        results = ball_model(frame, conf=0.25, iou=0.5, verbose=False)
+                        if results and len(results) > 0:
+                            result = results[0]
+                            if result.boxes is not None and len(result.boxes) > 0:
+                                best_box = None
+                                best_conf = 0
+                                for box in result.boxes:
+                                    conf = box.conf.cpu().numpy()[0]
+                                    if conf > best_conf:
+                                        best_conf = conf
+                                        best_box = box
+                                if best_box is not None and best_conf >= 0.25:
+                                    x1, y1, x2, y2 = best_box.xyxy[0].cpu().numpy()
+                                    ball_x = (x1 + x2) / 2
+                                    ball_y = (y1 + y2) / 2
+                                    last_ball_pos = (ball_x, ball_y)
+                                    if frame_num % 100 == 0:
+                                        print(f"Ball found via local YOLO at ({ball_x:.1f}, {ball_y:.1f}) conf={best_conf:.2f}")
+                    except Exception as e:
+                        if frame_num % 500 == 0:
+                            print(f"Local ball detection error: {e}")
+
         # Use last known ball position if not detected this frame
-        if ball_x is None and ball_y is None and last_ball_pos is not None:
+        if (ball_x is None or ball_y is None) and last_ball_pos is not None:
             ball_x, ball_y = last_ball_pos
 
         # --- Ball Speed Calculation ---
