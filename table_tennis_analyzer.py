@@ -6,7 +6,7 @@ import matplotlib.colors as mcolors
 from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
 from ultralytics import YOLO
-import easyocr
+import pytesseract
 import re, sys
 import ssl
 import os
@@ -20,11 +20,13 @@ load_dotenv()
 
 # Get Roboflow API key from environment
 ROBOFLOW_API_KEY = os.getenv('ROBOFLOW_API_KEY')
-if ROBOFLOW_API_KEY is None:
-    raise ValueError(
-        "Roboflow API key not found. Please create a .env file with "
-        "ROBOFLOW_API_KEY=your_api_key or set the ROBOFLOW_API_KEY environment variable."
-    )
+if ROBOFLOW_API_KEY is None or ROBOFLOW_API_KEY.strip() == '':
+    print("=" * 60, flush=True)
+    print("WARNING: ROBOFLOW_API_KEY not found in .env file!", flush=True)
+    print("Ball detection will use LOCAL YOLOv11 model only.", flush=True)
+    print("To enable Roboflow API, create .env file with:", flush=True)
+    print("  ROBOFLOW_API_KEY=your_api_key_here", flush=True)
+    print("=" * 60, flush=True)
 
 # Fix SSL certificate issues on macOS for EasyOCR model download
 try:
@@ -54,7 +56,7 @@ def cleanup_debug_files():
 cleanup_debug_files()
 
 START_FRAME = 0
-END_FRAME = 600
+END_FRAME = 20000
 
 SKELETON_CONNECTIONS = [
     ([0, 1], (255, 0, 0)),      # nose -> left_eye (blue)
@@ -138,95 +140,61 @@ def draw_skeleton(frame, kp_data, box_coords):
                 cv2.circle(frame, (jx, jy), 5, (0, 255, 255), -1)
 
 
-def parse_ocr_detections(detections, frame_height):
+def parse_ocr_detections_v2(p1_text, p2_text):
     """
-    Row-based scoreboard parsing with spatial column logic.
-    Scoreboard has two columns: LEFT 60% = Games, RIGHT 40% = Points.
-    Within each column, numbers appear top-to-bottom as: [Player1] [Player2].
-    Returns dict with p1_games, p1_points, p2_games, p2_points (None if not detected).
+    Parse Tesseract OCR output for scoreboard.
+    Accepts separate text for P1 and P2.
+    Uses robust noise filtering to handle spurious digits like '4'.
+    Returns dict with p1_games, p1_points, p2_games, p2_points.
     """
-    # Helper: extract ONLY digits using regex, print all detected strings for debugging
-    def extract_num(text):
-        import re, sys
-        # Print every detected string for debugging (flush for real-time output)
-        print(f"  OCR detected string: '{text}'", flush=True, file=sys.stdout)
+    result = {}
+    
+    for player_key, text in [("p1", p1_text), ("p2", p2_text)]:
         # Apply OCR error corrections
         t_clean = text.replace("O", "0").replace("o", "0")
         t_clean = t_clean.replace("I", "1").replace("l", "1").replace("|", "1")
-        t_clean = "".join(t_clean.split())
-        # Use regex to extract ALL digit sequences, take the LAST one
-        numbers = re.findall(r"\d+", t_clean)
-        if numbers:
-            num_str = numbers[-1]
-            return int(num_str)
-        return None
-
-    items = []  # (y_center, x_center, number)
-    for bbox, text, conf in detections:
-        if conf < 0.30:  # Lowered threshold for better OCR recall
-            continue
-        num = extract_num(text)
-        if num is None:
-            continue
-        y = (bbox[0][1] + bbox[2][1]) / 2
-        x = (bbox[0][0] + bbox[2][0]) / 2
-        items.append((y, x, num))
-
-    if len(items) < 2:
-        return None
-
-    items.sort(key=lambda x: x[0])
-
-    y_thresh = 0.015 * frame_height
-    rows = []
-    cur = [items[0]]
-    for it in items[1:]:
-        if abs(it[0] - cur[0][0]) <= y_thresh:
-            cur.append(it)
+        numbers = re.findall(r'\d+', t_clean)
+        print(f"  {player_key} numbers: {numbers}", flush=True, file=sys.stdout)
+        
+        # Robust Noise Filter:
+        # If 3 numbers are found (e.g., the noise '4' plus the '0' and '1'), take only the last 2.
+        # If 2 numbers are found, take both.
+        # If 1 number is found, treat it as points only.
+        # If 0 numbers are found, set to None.
+        if len(numbers) >= 3:
+            # Take last 2 (filter out leading noise like spurious '4')
+            row_nums = [int(n) for n in numbers[-2:]]
+            result[f"{player_key}_games"] = row_nums[0]
+            result[f"{player_key}_points"] = row_nums[1]
+        elif len(numbers) == 2:
+            row_nums = [int(n) for n in numbers]
+            result[f"{player_key}_games"] = row_nums[0]
+            result[f"{player_key}_points"] = row_nums[1]
+        elif len(numbers) == 1:
+            result[f"{player_key}_games"] = None
+            result[f"{player_key}_points"] = int(numbers[0])
         else:
-            rows.append(cur)
-            cur = [it]
-    rows.append(cur)
-
-    if len(rows) < 2:
-        return None
-    rows = rows[:2]
-
-    all_x = [it[1] for it in items]
-    if len(all_x) < 2:
-        return None
-    x_min, x_max = min(all_x), max(all_x)
-    x_range = x_max - x_min
-    if x_range < 1:
-        return None
-    x_split = x_min + 0.60 * x_range
-
-    result = {}
-    for row_idx, row in enumerate(rows):
-        player_key = "p1" if row_idx == 0 else "p2"
-        games = [it[2] for it in row if it[1] <= x_split]
-        points = [it[2] for it in row if it[1] > x_split]
-        result[f"{player_key}_games"] = games[0] if games else None
-        result[f"{player_key}_points"] = points[0] if points else None
-
-    if result["p1_games"] is None and result["p2_games"] is None:
-        return None
-
+            result[f"{player_key}_games"] = None
+            result[f"{player_key}_points"] = None
+    
+    print(f"  Parsed result: {result}", flush=True, file=sys.stdout)
     return result
+
 def _preprocess_roi_for_ocr(roi_img):
     """
     Pre-process ROI before OCR to improve digit recognition.
-    Applies grayscale conversion, thresholding with THRESH_BINARY_INV
-    (makes blue background white and white digits black - classic OCR trick),
-    and 2x upscaling to enhance small digit recognition.
+    Applies grayscale conversion, thresholding with THRESH_BINARY
+    (white digits on black background - ideal for Tesseract),
+    median blur to remove small noise dots, and 2x upscaling.
     """
     # Convert to grayscale
     gray = cv2.cvtColor(roi_img, cv2.COLOR_BGR2GRAY)
     # Apply Gaussian blur to reduce noise
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-    # Apply binary threshold with inversion: blue background becomes white,
-    # white digits become black - ideal for OCR
-    _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    # Apply binary threshold: white/bright red digits stay white on black background
+    _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # Remove small noise dots with median blur
+    thresh = cv2.medianBlur(thresh, 3)
     # Upscale by 2x to help OCR recognize small digits
     h, w = thresh.shape
     upscaled = cv2.resize(thresh, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
@@ -235,68 +203,135 @@ def _preprocess_roi_for_ocr(roi_img):
 
 def _update_score_with_confidence(parsed, score_state, last_known_score, frame_num, last_detected, last_detected_frame):
     """
-    Confidence-based score update with monotonic logic.
-    Handles OCR glitches by checking if the new score is plausible
-    (monotonically non-decreasing) and using confidence to decide.
+    Confidence-based score update with proper table tennis scoring rules.
+    
+    Table tennis scoring:
+    - Points increment 0→1→2→...→10→11 (win by 11, win by 2 if tied 10-10)
+    - Games increment when a player reaches 11 points (and wins by 2)
+    - Match typically best of 3 or 5 games
+    
+    This function ensures monotonic non-decreasing progression
+    and validates that score changes are plausible.
     """
-    # Calculate total scores (games * 10 + points) for monotonic check
-    new_p1 = parsed.get('p1_games', score_state['p1_games'])
-    new_p2 = parsed.get('p2_games', score_state['p2_games'])
-    new_p1p = parsed.get('p1_points', score_state['p1_points'])
-    new_p2p = parsed.get('p2_points', score_state['p2_points'])
-
-    # Handle None values from parsed
-    if new_p1 is None:
-        new_p1 = score_state['p1_games']
-    if new_p2 is None:
-        new_p2 = score_state['p2_games']
-    if new_p1p is None:
-        new_p1p = score_state['p1_points']
-    if new_p2p is None:
-        new_p2p = score_state['p2_points']
-
-    new_p1_calc = new_p1 * 10 + new_p1p
-    new_p2_calc = new_p2 * 10 + new_p2p
-    old_p1_calc = score_state['p1_games'] * 10 + score_state['p1_points']
-    old_p2_calc = score_state['p2_games'] * 10 + score_state['p2_points']
-
-    # Monotonic check: scores should not decrease
-    # Individual components must also not decrease (stronger validation)
-    if (new_p1_calc >= old_p1_calc and new_p2_calc >= old_p2_calc and
-        new_p1 >= score_state['p1_games'] and new_p2 >= score_state['p2_games'] and
-        new_p1p >= score_state['p1_points'] and new_p2p >= score_state['p2_points']):
-        # Additional plausibility check: score shouldn't jump too much in one frame
-        # (max 11 points per frame: 1 game = 10 points + 1 point, or just 1 point)
-        p1_jump = new_p1_calc - old_p1_calc
-        p2_jump = new_p2_calc - old_p2_calc
-
-        if p1_jump <= 11 and p2_jump <= 11:
-            # Update scores - only update last_known_score when we have valid column mapping
-            for key in ['p1_games', 'p2_games', 'p1_points', 'p2_points']:
-                if parsed[key] is not None:
-                    score_state[key] = parsed[key]
-            last_known_score.update(score_state)
-            return True
-        else:
-            print(f"REJECTED: Score jump too large - P1: {p1_jump}, P2: {p2_jump}. Detected P1:{new_p1_calc} P2:{new_p2_calc} but current P1:{old_p1_calc} P2:{old_p2_calc}. Check if columns are swapped.", flush=True)
-            return False
-    else:
-        # Log rejection reason
-        reasons = []
-        if new_p1_calc < old_p1_calc:
-            reasons.append(f"P1 decreased {old_p1_calc}->{new_p1_calc}")
-        if new_p2_calc < old_p2_calc:
-            reasons.append(f"P2 decreased {old_p2_calc}->{new_p2_calc}")
-        if new_p1 < score_state['p1_games']:
-            reasons.append(f"P1 games decreased")
-        if new_p2 < score_state['p2_games']:
-            reasons.append(f"P2 games decreased")
-        if new_p1p < score_state['p1_points']:
-            reasons.append(f"P1 points decreased")
-        if new_p2p < score_state['p2_points']:
-            reasons.append(f"P2 points decreased")
-        print(f"REJECTED: {'; '.join(reasons)}. Detected P1:{new_p1_calc} P2:{new_p2_calc} but current P1:{old_p1_calc} P2:{old_p2_calc}. Check if columns are swapped.", flush=True)
+    # Get parsed values (may be None)
+    new_p1_games = parsed.get('p1_games')
+    new_p2_games = parsed.get('p2_games')
+    new_p1_points = parsed.get('p1_points')
+    new_p2_points = parsed.get('p2_points')
+    
+    # If no values detected, skip update
+    if all(v is None for v in [new_p1_games, new_p2_games, new_p1_points, new_p2_points]):
         return False
+    
+    # Use current state as fallback for None values
+    curr_p1_games = score_state['p1_games']
+    curr_p2_games = score_state['p2_games']
+    curr_p1_points = score_state['p1_points']
+    curr_p2_points = score_state['p2_points']
+    
+    # Fill in missing values from current state
+    if new_p1_games is None:
+        new_p1_games = curr_p1_games
+    if new_p2_games is None:
+        new_p2_games = curr_p2_games
+    if new_p1_points is None:
+        new_p1_points = curr_p1_points
+    if new_p2_points is None:
+        new_p2_points = curr_p2_points
+    
+    # --- MONOTONICITY CHECKS ---
+    # Games and points should never decrease
+    if (new_p1_games < curr_p1_games or new_p2_games < curr_p2_games or
+        new_p1_points < curr_p1_points or new_p2_points < curr_p2_points):
+        print(f"  REJECTED: Score decreased (P1: {curr_p1_games}.{curr_p1_points}→{new_p1_games}.{new_p1_points}, "
+              f"P2: {curr_p2_games}.{curr_p2_points}→{new_p2_games}.{new_p2_points})", flush=True)
+        return False
+    
+    # --- POINTS PROGRESSION VALIDATION ---
+    # Points can only be 0-11 (or higher in extended play with deuce)
+    if new_p1_points > 15 or new_p2_points > 15:
+        print(f"  REJECTED: Points too high (P1: {new_p1_points}, P2: {new_p2_points})", flush=True)
+        return False
+    
+    # --- GAMES PROGRESSION VALIDATION ---
+    # Games should be 0-3 for typical match (best of 5)
+    if new_p1_games > 3 or new_p2_games > 3:
+        print(f"  REJECTED: Games too high (P1: {new_p1_games}, P2: {new_p2_games})", flush=True)
+        return False
+    
+    # --- GAME WIN LOGIC ---
+    # A player wins a game by reaching >= 11 points AND leading by >= 2
+    # So the only valid point values when games increment are:
+    # - Points >= 11 for winner
+    # - OR points < 10 for both (uncommon but possible)
+    # 
+    # Check if games incremented
+    p1_game_increased = new_p1_games > curr_p1_games
+    p2_game_increased = new_p2_games > curr_p2_games
+    
+    if p1_game_increased:
+        # Player 1 won a game - their points should be >= 11 (or match ended)
+        if new_p1_points < 10 and new_p1_points > 0:
+            print(f"  REJECTED: P1 game increased but points={new_p1_points} (should be >= 11 or 0)", flush=True)
+            return False
+    
+    if p2_game_increased:
+        # Player 2 won a game - their points should be >= 11 (or match ended)
+        if new_p2_points < 10 and new_p2_points > 0:
+            print(f"  REJECTED: P2 game increased but points={new_p2_points} (should be >= 11 or 0)", flush=True)
+            return False
+    
+    # --- POINT JUMP VALIDATION ---
+    # Calculate total score for jump validation
+    # Total = games * 15 + points (using 15 as multiplier to separate game/point spaces)
+    old_total_p1 = curr_p1_games * 15 + curr_p1_points
+    old_total_p2 = curr_p2_games * 15 + curr_p2_points
+    new_total_p1 = new_p1_games * 15 + new_p1_points
+    new_total_p2 = new_p2_games * 15 + new_p2_points
+    
+    p1_jump = new_total_p1 - old_total_p1
+    p2_jump = new_total_p2 - old_total_p2
+    
+    # Max jump: 1 game (15) + up to 11 points = 26 in extreme case
+    # But more realistically: points can jump by 1-2 per frame, games by 0-1
+    # Use generous threshold of 30 to allow for OCR errors
+    MAX_JUMP = 30
+    
+    if p1_jump > MAX_JUMP or p2_jump > MAX_JUMP:
+        print(f"  REJECTED: Score jump too large (P1: +{p1_jump}, P2: +{p2_jump})", flush=True)
+        print(f"    Transition: P1 {curr_p1_games}.{curr_p1_points} → {new_p1_games}.{new_p1_points}, "
+              f"P2 {curr_p2_games}.{curr_p2_points} → {new_p2_games}.{new_p2_points}", flush=True)
+        return False
+    
+    # --- AMBIGUOUS MAPPING RESOLUTION ---
+    # OCR gives us 2 numbers per player. Which is games and which is points?
+    # We need to check if the mapping makes sense with current state.
+    # 
+    # Case 1: Both games and points increased - use as-is (already validated)
+    # Case 2: Only one increased - likely correct mapping
+    # Case 3: Neither increased - might be same score, or OCR read wrong numbers
+    
+    if (new_p1_games == curr_p1_games and new_p1_points == curr_p1_points and
+        new_p2_games == curr_p2_games and new_p2_points == curr_p2_points):
+        # No change detected - might be correct (score hasn't changed)
+        # or might be OCR reading old/incorrect values
+        print(f"  REJECTED: No score change detected", flush=True)
+        return False
+    
+    # --- ACCEPT UPDATE ---
+    # All checks passed - update state
+    score_state['p1_games'] = new_p1_games
+    score_state['p2_games'] = new_p2_games
+    score_state['p1_points'] = new_p1_points
+    score_state['p2_points'] = new_p2_points
+    
+    last_known_score.update(score_state)
+    
+    print(f"  ACCEPTED: P1 {curr_p1_games}.{curr_p1_points} → {new_p1_games}.{new_p1_points}, "
+          f"P2 {curr_p2_games}.{curr_p2_points} → {new_p2_games}.{new_p2_points} "
+          f"(jumps: P1 +{p1_jump}, P2 +{p2_jump})", flush=True)
+    
+    return True
 
 def analyze_video(input_path, output_video_path, output_csv_path):
     # Use YOLOv11 for player detection
@@ -311,12 +346,9 @@ def analyze_video(input_path, output_video_path, output_csv_path):
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = int(cap.get(cv2.CAP_PROP_FPS))
 
-    # Initialize EasyOCR reader with GPU acceleration (MPS on Mac)
-    try:
-        ocr_reader = easyocr.Reader(['en'], gpu=True)
-    except Exception as e:
-        print(f"Warning: EasyOCR init failed ({e}); OCR disabled.")
-        ocr_reader = None
+    # Initialize OCR reader - using pytesseract only
+    ocr_reader = "pytesseract"  # Placeholder to enable OCR path
+    print("OCR initialized (pytesseract)")
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if END_FRAME == 0:
@@ -329,13 +361,8 @@ def analyze_video(input_path, output_video_path, output_csv_path):
 
     csv_file = open(output_csv_path, 'w', newline='')
     csv_writer = csv.writer(csv_file)
-    csv_writer.writerow(['frame', 'player1_x', 'player1_y', 'player2_x', 'player2_y', 'ball_x', 'ball_y', 'p1_score', 'p2_score'])
+    csv_writer.writerow(['frame', 'player1_x', 'player1_y', 'player2_x', 'player2_y', 'ball_x', 'ball_y', 'p1_games', 'p1_points', 'p2_games', 'p2_points'])
 
-    # Scoreboard ROI (bottom-left where numbers are) - TIGHTER FOCUS on blue score boxes
-    roi_x = int(width * 0.02)
-    roi_y = int(height * 0.80)
-    roi_w = int(width * 0.22)   # Increased to give numbers more space
-    roi_h = int(height * 0.15)  # Increased to prevent cutting off digits
     score_state = {'p1_games': 0, 'p2_games': 0, 'p1_points': 0, 'p2_points': 0}
     last_known_score = {'p1_games': 0, 'p2_games': 0, 'p1_points': 0, 'p2_points': 0}
     # Temporal smoothing: track last detected numbers for consecutive frame validation
@@ -352,23 +379,30 @@ def analyze_video(input_path, output_video_path, output_csv_path):
 
     # Initialize Roboflow API client for ball detection (primary)
     roboflow_client = None
+    use_roboflow = False  # Flag to track if Roboflow should be used
+    
     try:
-        rf = Roboflow(api_key=ROBOFLOW_API_KEY)
-        # Use workspace 'omers-workspace-9riz7', project 'my-first-project-emlbz' version 1
-        project = rf.workspace('omers-workspace-9riz7').project('my-first-project-emlbz')
-        roboflow_client = project.version(1).model
-        print("Roboflow API client initialized for ball detection")
+        if not ROBOFLOW_API_KEY or ROBOFLOW_API_KEY.strip() == '':
+            print("Warning: ROBOFLOW_API_KEY not found in .env. Using local ball detection only.", flush=True)
+        else:
+            rf = Roboflow(api_key=ROBOFLOW_API_KEY)
+            project = rf.workspace('omers-workspace-9riz7').project('my-first-project-emlbz')
+            roboflow_client = project.version(1).model
+            use_roboflow = True
+            print("Roboflow API client initialized for ball detection", flush=True)
     except Exception as e:
-        print(f"Warning: Roboflow API initialization failed ({e}). Will rely on local fallback only.")
+        print(f"Warning: Roboflow API initialization failed ({e}). Using local ball detection only.", flush=True)
+        use_roboflow = False
+        roboflow_client = None
 
-    # Try to load a local ball detection model (YOLOv11) as fallback
+    # Try to load a local ball detection model (YOLOv11) as fallback/primary
     ball_model = None
     try:
-        ball_model = YOLO("yolov11n.pt")
+        ball_model = YOLO("yolo11n.pt")
         ball_model.to(device)
-        print("Local YOLOv11 model loaded for ball detection (fallback)")
+        print("Local YOLOv11 model loaded for ball detection", flush=True)
     except Exception as e:
-        print(f"Local ball model not available ({e}). Roboflow API will be the only ball detection method.")
+        print(f"Local ball model not available ({e}). Roboflow API will be the only ball detection method.", flush=True)
         ball_model = None
 
     # Batch frame buffer for API-based ball detection
@@ -386,6 +420,9 @@ def analyze_video(input_path, output_video_path, output_csv_path):
 
         # --- Scoreboard OCR (every 30 frames for speed) ---
         if ocr_reader is not None and frame_num % 30 == 0:
+            # Static hardcoded ROI for stationary camera (based on 1920x1080)
+            # Tighter ROI: only capture the digits on the right side
+            roi_x, roi_y, roi_w, roi_h = 370, 850, 230, 150           
             fh, fw = frame.shape[:2]
             y1 = roi_y
             y2 = min(roi_y + roi_h, fh)
@@ -393,30 +430,40 @@ def analyze_video(input_path, output_video_path, output_csv_path):
             x2 = min(roi_x + roi_w, fw)
             if y2 > y1 and x2 > x1:
                 roi_img = frame[y1:y2, x1:x2]
-                # OCR Pre-processing: grayscale + threshold before calling readtext
                 roi_processed = _preprocess_roi_for_ocr(roi_img)
-                # Save debug images (both raw and pre-processed) for Frame 0 and every 500 frames
-                if True:  # Save every OCR attempt for debugging
-                    cv2.imwrite(os.path.join(raw_roi_dir, f"debug_scoreboard_raw_frame_{frame_num}.jpg"), roi_img)
-                    cv2.imwrite(os.path.join(processed_roi_dir, f"debug_scoreboard_thresh_frame_{frame_num}.jpg"), roi_processed)
+                # Save debug images
+                cv2.imwrite(os.path.join(raw_roi_dir, f"debug_scoreboard_raw_frame_{frame_num}.jpg"), roi_img)
+                cv2.imwrite(os.path.join(processed_roi_dir, f"debug_scoreboard_thresh_frame_{frame_num}.jpg"), roi_processed)
                 try:
-                    ocr_detections = ocr_reader.readtext(roi_processed, detail=1, paragraph=False)
-                    parsed = parse_ocr_detections(ocr_detections, fh)
+                    # Split roi_processed horizontally into top_half (P1) and bottom_half (P2)
+                    h = roi_processed.shape[0]
+                    top_half = roi_processed[:h//2, :]
+                    bottom_half = roi_processed[h//2:, :]
+                    
+                    # Run pytesseract on EACH half separately
+                    p1_text = pytesseract.image_to_string(top_half, config='--psm 7 -c tessedit_char_whitelist=0123456789')
+                    p2_text = pytesseract.image_to_string(bottom_half, config='--psm 7 -c tessedit_char_whitelist=0123456789')
+                    
+                    print(f"Frame {frame_num} P1 raw OCR: '{p1_text}' P2 raw OCR: '{p2_text}'", flush=True)
+                    parsed = parse_ocr_detections_v2(p1_text, p2_text)
                     if parsed:
-                        # Confidence-based update with monotonic logic
-                        _update_score_with_confidence(parsed, score_state, last_known_score, frame_num, last_detected, last_detected_frame)
-                except Exception:
-                    pass
+                        if _update_score_with_confidence(parsed, score_state, last_known_score, frame_num, last_detected, last_detected_frame):
+                            print(f"Frame {frame_num} score_state updated: {score_state}", flush=True)
+                except Exception as e:
+                    print(f"OCR error: {e}", flush=True)
 
         # Use last known score for frames without OCR (persist between detections)
-        p1_calc = last_known_score['p1_games'] * 10 + last_known_score['p1_points']
-        p2_calc = last_known_score['p2_games'] * 10 + last_known_score['p2_points']
+        # Write actual incremental values (games and points separately) to CSV
+        csv_p1_games = last_known_score['p1_games']
+        csv_p1_points = last_known_score['p1_points']
+        csv_p2_games = last_known_score['p2_games']
+        csv_p2_points = last_known_score['p2_points']
 
         # --- Ball Detection (every N frames) ---
         ball_x, ball_y = None, None
         if frame_num % ball_detection_interval == 0:
-            # Priority 1: Try Roboflow API first
-            if roboflow_client is not None:
+            # Priority 1: Try Roboflow API first (if available)
+            if use_roboflow and roboflow_client is not None:
                 try:
                     # Roboflow inference - returns list of predictions
                     predictions = roboflow_client.predict(frame, confidence=0.25, overlap=0.5).json()
@@ -438,36 +485,37 @@ def analyze_video(input_path, output_video_path, output_csv_path):
                             ball_y = best_pred['y']
                             last_ball_pos = (ball_x, ball_y)
                             if frame_num % 100 == 0:
-                                print(f"Ball found via Roboflow API at ({ball_x:.1f}, {ball_y:.1f}) conf={best_conf:.2f}")
+                                print(f"Ball found via Roboflow API at ({ball_x:.1f}, {ball_y:.1f}) conf={best_conf:.2f}", flush=True)
                 except Exception as e:
                     if frame_num % 500 == 0:
-                        print(f"Roboflow API error: {e}")
+                        print(f"Roboflow API error at frame {frame_num}: {e}", flush=True)
+                        use_roboflow = False  # Disable Roboflow after error
 
-            # Priority 2: Fallback to local YOLOv11 model if Roboflow didn't detect
-            if ball_x is None or ball_y is None:
-                if ball_model is not None:
-                    try:
-                        results = ball_model(frame, conf=0.25, iou=0.5, verbose=False)
-                        if results and len(results) > 0:
-                            result = results[0]
-                            if result.boxes is not None and len(result.boxes) > 0:
-                                best_box = None
-                                best_conf = 0
-                                for box in result.boxes:
-                                    conf = box.conf.cpu().numpy()[0]
-                                    if conf > best_conf:
-                                        best_conf = conf
-                                        best_box = box
-                                if best_box is not None and best_conf >= 0.25:
-                                    x1, y1, x2, y2 = best_box.xyxy[0].cpu().numpy()
-                                    ball_x = (x1 + x2) / 2
-                                    ball_y = (y1 + y2) / 2
-                                    last_ball_pos = (ball_x, ball_y)
-                                    if frame_num % 100 == 0:
-                                        print(f"Ball found via local YOLO at ({ball_x:.1f}, {ball_y:.1f}) conf={best_conf:.2f}")
-                    except Exception as e:
-                        if frame_num % 500 == 0:
-                            print(f"Local ball detection error: {e}")
+            # Priority 2: Fallback to local YOLOv11 model (always tries if model available)
+            # This serves as both initial primary and fallback
+            if (ball_x is None or ball_y is None) and ball_model is not None:
+                try:
+                    results = ball_model(frame, conf=0.25, iou=0.5, verbose=False)
+                    if results and len(results) > 0:
+                        result = results[0]
+                        if result.boxes is not None and len(result.boxes) > 0:
+                            best_box = None
+                            best_conf = 0
+                            for box in result.boxes:
+                                conf = box.conf.cpu().numpy()[0]
+                                if conf > best_conf:
+                                    best_conf = conf
+                                    best_box = box
+                            if best_box is not None and best_conf >= 0.25:
+                                x1, y1, x2, y2 = best_box.xyxy[0].cpu().numpy()
+                                ball_x = (x1 + x2) / 2
+                                ball_y = (y1 + y2) / 2
+                                last_ball_pos = (ball_x, ball_y)
+                                if frame_num % 100 == 0:
+                                    print(f"Ball found via local YOLO at ({ball_x:.1f}, {ball_y:.1f}) conf={best_conf:.2f}", flush=True)
+                except Exception as e:
+                    if frame_num % 500 == 0:
+                        print(f"Local ball detection error at frame {frame_num}: {e}", flush=True)
 
         # Use last known ball position if not detected this frame
         if (ball_x is None or ball_y is None) and last_ball_pos is not None:
@@ -538,7 +586,8 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         if is_valid and len(selected_players) == 2:
             p1 = selected_players[0]
             p2 = selected_players[1]
-            csv_writer.writerow([frame_num, p1[0], p1[1], p2[0], p2[1], ball_x, ball_y, p1_calc, p2_calc])
+            csv_writer.writerow([frame_num, p1[0], p1[1], p2[0], p2[1], ball_x, ball_y,
+                                csv_p1_games, csv_p1_points, csv_p2_games, csv_p2_points])
             
             # FPS-Style Corner Bounding Boxes (Warzone style)
             corner_len = 25
@@ -589,7 +638,8 @@ def analyze_video(input_path, output_video_path, output_csv_path):
             
         elif is_valid and len(selected_players) == 1:
             p1 = selected_players[0]
-            csv_writer.writerow([frame_num, p1[0], p1[1], '', '', ball_x, ball_y, p1_calc, p2_calc])
+            csv_writer.writerow([frame_num, p1[0], p1[1], '', '', ball_x, ball_y,
+                                csv_p1_games, csv_p1_points, csv_p2_games, csv_p2_points])
             # Single player - still draw FPS corners
             corner_len = 25
             line_width = 3
@@ -609,7 +659,8 @@ def analyze_video(input_path, output_video_path, output_csv_path):
             cv2.rectangle(frame, (tag_x, tag_y - tag_h), (tag_x + tag_w, tag_y), (0, 200, 0), -1)
             cv2.putText(frame, "P1", (tag_x + tag_w // 2 - 8, tag_y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         else:
-            csv_writer.writerow([frame_num, '', '', '', '', ball_x, ball_y, p1_calc, p2_calc])
+            csv_writer.writerow([frame_num, '', '', '', '', ball_x, ball_y,
+                                csv_p1_games, csv_p1_points, csv_p2_games, csv_p2_points])
 
         # --- Professional HUD: Semi-transparent dark grey scoreboard (Top-Left) ---
         # Create overlay for HUD
@@ -623,9 +674,9 @@ def analyze_video(input_path, output_video_path, output_csv_path):
         cv2.putText(frame, "[P1] BATRA", (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
         cv2.putText(frame, "[P2] SUH", (20, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
         
-        # Score values in bright green/red
-        cv2.putText(frame, f"{p1_calc}", (180, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-        cv2.putText(frame, f"{p2_calc}", (180, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 100, 255), 2)
+        # Score values in bright green/red (show G.P format: Games.Points)
+        cv2.putText(frame, f"{last_known_score['p1_games']}.{last_known_score['p1_points']}", (180, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        cv2.putText(frame, f"{last_known_score['p2_games']}.{last_known_score['p2_points']}", (180, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 100, 255), 2)
         
         # Ball Speed display (only when ball is in active play)
         if ball_speed_kmh is not None and ball_speed_kmh > 5:  # Only show when moving fast enough
@@ -866,23 +917,42 @@ def generate_ball_heatmap(csv_path, output_path, input_video_path="input.mp4"):
 
 def generate_score_chart(csv_path, output_path='score_chart.png'):
     df = pd.read_csv(csv_path)
-    required_cols = ['p1_score', 'p2_score']
-    if not all(col in df.columns for col in required_cols):
+    
+    # Check column format - new format has p1_games, p1_points, p2_games, p2_points
+    # Old format had p1_score, p2_score
+    if 'p1_games' in df.columns and 'p1_points' in df.columns:
+        # New format: calculate total score from games*11 + points
+        # (Using 11 as multiplier since max points per game is 11)
+        score_col_p1 = 'p1_games'  # Will show games
+        score_col_p2 = 'p2_games'
+        use_games = True
+    elif 'p1_score' in df.columns and 'p2_score' in df.columns:
+        # Old format
+        score_col_p1 = 'p1_score'
+        score_col_p2 = 'p2_score'
+        use_games = False
+    else:
         print("Error: CSV missing required score columns.")
+        print(f"Available columns: {list(df.columns)}")
         return
-    for col in required_cols:
+    
+    for col in [score_col_p1, score_col_p2]:
         df[col] = pd.to_numeric(df[col], errors='coerce')
-    df[required_cols] = df[required_cols].ffill()
+    df[[score_col_p1, score_col_p2]] = df[[score_col_p1, score_col_p2]].ffill()
+    
     if len(df) >= 2000:
         df_plot = df.iloc[::10]
     else:
         df_plot = df
+    
     plt.figure(figsize=(12, 6))
-    plt.plot(df_plot['frame'], df_plot['p1_score'], label='Player 1', color='blue', linewidth=2)
-    plt.plot(df_plot['frame'], df_plot['p2_score'], label='Player 2', color='red', linewidth=2)
+    label_p1 = 'Player 1 Games' if use_games else 'Player 1 Score'
+    label_p2 = 'Player 2 Games' if use_games else 'Player 2 Score'
+    plt.plot(df_plot['frame'], df_plot[score_col_p1], label=label_p1, color='blue', linewidth=2)
+    plt.plot(df_plot['frame'], df_plot[score_col_p2], label=label_p2, color='red', linewidth=2)
     plt.xlabel('Frame')
-    plt.ylabel('Score')
-    plt.title('Score Over Time')
+    plt.ylabel('Games' if use_games else 'Score')
+    plt.title('Score Progression Over Time')
     plt.legend()
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
@@ -892,7 +962,7 @@ def generate_score_chart(csv_path, output_path='score_chart.png'):
 
 
 if __name__ == "__main__":
-    analyze_video("input.mp4", "UI_Design_Test.mp4", "player_positions.csv")
+    analyze_video("input.mp4", "Table_Tennis_5Min_Analysis.mp4", "analysis_data_5min.csv")
     # Use cleaned CSV for score chart (filters out close-ups/replays)
     generate_score_chart("player_positions_cleaned.csv", "score_chart.png")
     # Use cleaned CSV for player position heatmap (filtered to gameplay frames only)
