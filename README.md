@@ -1,61 +1,65 @@
-Table Tennis Match Analyzer - Computer Vision Project
+# Table Tennis Match Analyzer
 
-Introduction
-This project provide a complete system for analyzing table tennis matches using Computer Vision. The system track players (using skeletons), the ball, and the scoreboard in real time to generate statistics and visual insights like heatmaps and score charts.
+A computer-vision pipeline that turns broadcast table tennis footage into match data. It tracks both players' skeletons and the ball, reads the on-screen scoreboard, drops replays and close-ups, and outputs an annotated video, a per-frame CSV, position heatmaps and a score chart.
 
-Key Features
+![Annotated frame: player skeletons, bounding boxes and ball tracking](docs/demo_frame.jpg)
 
-Player Tracking: Uses YOLOv11-pose model to detect players and draw skeletons.
+## What it does
 
-Ball Detection: Dual-layer detection using a custom Roboflow model with a local YOLOv11 fallback for better reliability.
+| Step | How |
+|---|---|
+| **Player tracking** | YOLOv11-pose detects both players and their 17 keypoints. The skeleton and box of each player are drawn on every frame. |
+| **Ball detection** | A custom Roboflow model, with a local YOLOv11 model as the fallback. If the API key is missing or the API fails repeatedly, the pipeline switches to the local model and keeps running. |
+| **Live-play filter** | A frame counts as gameplay only if exactly two players are detected, neither one fills more than 15% of the frame, and they stand at least 25% of the frame width apart. This removes close-ups, replays and crowd shots. In the sample run, 9,317 of 20,000 broadcast frames were kept as live play. |
+| **Scoreboard OCR** | See below. |
+| **Analytics** | Player and ball heatmaps over the court, and a score-progression chart, generated from the cleaned CSV. |
 
-Advanced Scoreboard OCR: A robust OCR pipeline that use Otsu's thresholding and image splitting to read the score and ignore visual noise (like the server indicator).
+## Scoreboard OCR
 
-Automated Data Cleaning: Filters out close-ups and replays to keep only actual gameplay data.
+Broadcast scoreboards are small, low-contrast and full of graphics (flags, names, a server indicator), so plain OCR returns a lot of noise. The pipeline:
 
-Visual Analytics: Generates player/ball heatmaps and score progression charts automatically.
+1. Crops a tight region around the score digits only.
+2. Converts to grayscale, applies a Gaussian blur and **Otsu thresholding** (adapts to the broadcast's lighting instead of a fixed threshold), removes specks with a median blur and upscales 2x.
+3. Splits the region into **two rows, one per player**, and runs Tesseract on each with a digits-only whitelist in single-line mode.
+4. Validates every new reading against **table tennis rules** before accepting it: scores never go down, a game ends at 11 with a 2-point lead, and implausible jumps are rejected. Readings that fail are logged and dropped, so the last valid score is kept.
 
-Installation
+## Tech stack
 
-Install Tesseract OCR:
+Python · Ultralytics YOLOv11 (pose + detection) · Roboflow · OpenCV · Tesseract (pytesseract) · pandas · matplotlib · PyTorch (Apple MPS acceleration when available)
 
-On macOS: brew install tesseract
+## Running it
 
-Ensure pytesseract can find the path.
+1. Install Tesseract: `brew install tesseract` (macOS) or `apt install tesseract-ocr` (Linux).
+2. Install the Python dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. Optional: to use the Roboflow ball model, create a `.env` file:
+   ```
+   ROBOFLOW_API_KEY=your_key_here
+   ```
+   Without it, the local YOLOv11 model detects the ball.
+4. Put the match video in the project folder as `input.mp4` and run:
+   ```bash
+   python table_tennis_analyzer.py
+   ```
 
-Install Python Dependencies:
-pip install -r requirements.txt
+### Output
 
-Environment Setup:
-Create a .env file and add your Roboflow API Key:
-ROBOFLOW_API_KEY=your_key_here
-Note: If no key is provided, the system will use the local YOLO model for the ball.
+- `Table_Tennis_5Min_Analysis.mp4`: the annotated video
+- `analysis_data_5min.csv`: per-frame player positions, ball position and score
+- `player_heatmap.png`, `ball_heatmap.png`, `score_chart.png`
 
-Usage
+## Project structure
 
-Place your video file named input.mp4 in the root directory and run:
-python table_tennis_analyzer.py
+```
+table_tennis_analyzer.py       main pipeline: detection, tracking, OCR, rendering, charts
+clean_csv.py                   filters non-gameplay frames out of an existing CSV
+table_tennis_analyzer_test.py  earlier version of the pipeline, using EasyOCR
+docs/                          README images
+```
 
-The script will process the video and generate:
+## Known limitations
 
-Table_Tennis_5Min_Analysis.mp4: The annotated video.
-
-analysis_data_5min.csv: Raw detection data.
-
-score_chart.png, player_heatmap.png, ball_heatmap.png: Final visualizations.
-
-Technical Highlights
-
-OCR Robustness: The system splits the scoreboard ROI into two rows to increase Tesseract accuracy and uses a custom filter to remove the "4" noise often caused by the blue server triangle.
-
-Coordinate System: The ROI for the scoreboard is optimized at (370, 850) to capture only digits and avoid flags or names.
-
-Performance: Uses GPU acceleration (MPS/CUDA) when available for faster YOLO inference.
-
-Project Structure
-
-table_tennis_analyzer.py: The main analysis engine.
-
-clean_csv.py: Logic for filtering non-gameplay frames.
-
-requirements.txt: List of necessary Python libraries.
+- The scoreboard crop is tuned for one broadcast layout (WTT, 1920x1080). Another broadcaster needs a new crop region.
+- OCR is the weakest link: on some frames the reading is rejected by validation, and the score shown stays at the last valid value until a clean reading arrives.
